@@ -19,6 +19,7 @@
 ```php
 sg("washer.command", "Start");          // запустить программу, заданную в washer.Programm
 sg("washer.command", "Stop");           // остановить
+sg("washer.command", "StartSmartMode");   // умный режим из конфига модели (SmartMode), если есть
 sg("washer.command", "WakeUp");
 sg("washer.command", "Off");
 sg("washer.command", "SetCustomProgramm");   // прописать свою программу без старта
@@ -60,6 +61,7 @@ callMethodSafe("LGsmartthinq.start_wash", array($device_id, $course, array(
 )));
 
 callMethodSafe("LGsmartthinq.stop_wash", array($device_id));
+callMethodSafe("LGsmartthinq.start_smart_mode", array($device_id, 'MODE020')); // готовый старт из SmartMode конфига; без 2-го аргумента - первый режим
 callMethodSafe("LGsmartthinq.wake_up_device", array($device_id));
 callMethodSafe("LGsmartthinq.power_off_device", array($device_id));
 callMethodSafe("LGsmartthinq.set_custom_program", array($device_id, $course, $params)); // прописать без старта
@@ -85,7 +87,10 @@ LG не хранит список курсов в самом модуле — о
   в списке устройств аккаунта (`LGAPI::get_homes()` / `set_devices()`).
 - `modules/LGsmartthinq/LGAPI_localization_<deviceType>.json` — локализация подписей
   (`LGAPI.php:get_device_localization()`). Качается по `$device->langPackProductTypeUri` +
-  `$device->langPackModelUri`.
+  `$device->langPackModelUri` и сохраняется демоном опроса (`save_device_localization()`) на сутки;
+  при сбое скачивания отдаётся прежний файл, повтор не чаще раза в час. Вкладка «Описание работы»
+  берёт русский текст из этого файла, а для ключей без русского текста — из встроенного словаря
+  `modules/LGsmartthinq/LGHelp_ru.json` (перевод по смыслу, не официальный).
 
 Оба файла появляются в `modules/LGsmartthinq/` сами по себе, как только модуль хоть раз дернул
 `get_device_configuration()`/`get_device_localization()` для устройства (это происходит при
@@ -174,3 +179,19 @@ LG ThinQ — это и есть корректный набор параметр
   секунд опрашивает устройства.
 - `templates/LGsmartthinq/lgsmarthinq_devices_edit_default.html` +
   `modules/LGsmartthinq/lgsmarthinq_devices_edit.inc.php` — карточка устройства и кнопка "Стирка".
+
+## 5. Тесты
+
+Без зависимостей, без Majordomo и без доступа к LG (сеть и БД подменены заглушками в `tests/bootstrap.php`):
+
+```
+php tests/run.php            # все
+php tests/run.php smart      # только тесты, в названии которых есть "smart"
+```
+
+Любое предупреждение или deprecated PHP считается падением теста. Тесты используют конфигурацию модели из
+`docs/LGAPI_configuration_201.json`. Покрыто: сборка данных команд по шаблону конфига (в т.ч. умные курсы и флаги),
+разбор данных мониторинга, коды ответов LG и повторы, кеш конфигурации и локализации, ожидание пробуждения, скачивание
+умного курса, запуск стирки и умного режима, цикл опроса (дубли свойств, `ApiError`, пропавшие устройства), справка.
+Для PHP 7.3 (Raspberry) в репозитории нет проверки: код написан без синтаксиса новее PHP 7.0.
+

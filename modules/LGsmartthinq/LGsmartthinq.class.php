@@ -13,6 +13,8 @@ require DIR_MODULES . '/LGsmartthinq/LGAPI.php';
 
 class LGsmartthinq extends module
 {
+    public $api;
+
     /**
      * LGsmartthinq
      *
@@ -284,6 +286,8 @@ class LGsmartthinq extends module
                         $this->start_wash($device_id, $Programm);
                     } else if ($value == 'Stop') {
                         $this->stop_wash($device_id);
+                    } else if ($value == 'StartSmartMode') {
+                        $this->start_smart_mode($device_id);
                     } else if ($value == 'WakeUp') {
                         $this->wake_up_device($device_id);
                     } else if ($value == 'Off') {
@@ -351,19 +355,92 @@ class LGsmartthinq extends module
             debmes("start_wash: no program (course) specified for device_id='$device_id'", 'lgsmarthinq');
             return Null;
         }
-        # ChildLock - физическая защита от детей на панели машинки (бит Option2 из Monitoring.protocol),
-        # удалённой команды снять её нет - это читаемый статус, а не управляемая настройка (см. LGAPI_configuration_<deviceType>.json)
-        if ($this->get_device_property($device_id, 'ChildLock') == '@CP_ON_EN_W') {
-            debmes("start_wash: device_id='$device_id' - включена защита от детей на панели, Start не отправляется. Снимите блокировку руками на самой машинке", 'lgsmarthinq');
+        if ($this->child_lock_on($device_id, 'start_wash')) {
             return Null;
         }
         $device->Course = $course;
         $device->Programm = $course; #FIXME надо придумать как передавать программу стирки
-        $this->api->start_command($device, 'Control', 'Operation', 'WakeUp', Null); # будим машинку перед стартом программы
-        if ($params) {
+        $this->wake_up_and_wait($device); # будим машинку и ждём, пока она проснётся
+        if ($this->api->is_smart_course($device, $course)) {
+            # как в приложении LG: умный курс сначала скачивается в машинку, потом запускается
+            if (!$this->api->download_smart_course($device, $course, $params)) {
+                debmes("start_wash: умный курс '$course' не скачался в устройство device_id='$device_id', Start не отправляется", 'lgsmarthinq');
+                return Null;
+            }
+        } else if ($params) {
             $this->api->update_course_command($device, $params);
         }
         return $this->api->start_command($device, 'Control', 'Operation', 'Start', $params);
+    }
+
+    # WakeUp и ожидание выхода из режима ожидания; если не проснулась - пишем в лог и всё равно пробуем команду
+    function wake_up_and_wait($device)
+    {
+        $wake = clone $device;
+        $wake->Programm = Null; # иначе к WakeUp прикрепились бы данные курса от Start
+        $this->api->start_command($wake, 'Control', 'Operation', 'WakeUp', Null);
+        if (!$this->api->wait_until_awake($wake)) {
+            debmes("wake_up_and_wait: устройство deviceId='$device->deviceId' не подтвердило пробуждение за 20 с, продолжаю", 'lgsmarthinq');
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * Диагностика ThinQ2: сырые ответы network-status и energy-history (формат в документации приложения не
+     * раскрыт). Сохраняются в LGAPI_probe_<deviceType>_<network|energy>.json рядом с модулем и возвращаются.
+     */
+    function probe_device($device_id)
+    {
+        $this->getConfig();
+        $this->set_tokens_to_api();
+        $device = $this->getDeviceByID($device_id);
+        if (!$device || !$device->deviceId) {
+            return Null;
+        }
+        $type = preg_match('/^[A-Za-z0-9_-]+$/', (string)$device->deviceType) ? $device->deviceType : 'unknown';
+        $result = array();
+        foreach (array('network' => 'get_network_status', 'energy' => 'get_energy_history') as $kind => $method) {
+            $json = json_encode($this->api->$method($device), JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT);
+            file_put_contents(__DIR__ . "/LGAPI_probe_{$type}_{$kind}.json", $json);
+            $result[$kind] = $json;
+        }
+        return $result;
+    }
+
+    # ChildLock - физическая защита от детей на панели машинки (бит Option2 из Monitoring.protocol),
+    # удалённой команды снять её нет - это читаемый статус, а не управляемая настройка (см. LGAPI_configuration_<deviceType>.json)
+    function child_lock_on($device_id, $caller)
+    {
+        if ($this->get_device_property($device_id, 'ChildLock') != '@CP_ON_EN_W') {
+            return false;
+        }
+        debmes("$caller: device_id='$device_id' - включена защита от детей на панели, Start не отправляется. Снимите блокировку руками на самой машинке", 'lgsmarthinq');
+        return true;
+    }
+
+    /**
+     * start_smart_mode
+     *
+     * Запуск "умного режима" устройства (SmartMode из конфига модели, например MODE020 - готовый старт
+     * со своими параметрами). Без $mode берётся первый режим из конфига. Как и start_wash, сначала будит машинку.
+     *
+     * @access public
+     */
+    function start_smart_mode($device_id, $mode = Null)
+    {
+        $this->getConfig();
+        $this->set_tokens_to_api();
+        $device = $this->getDeviceByID($device_id);
+        if (!$device || !$device->deviceId) {
+            debmes("start_smart_mode: device not found, device_id='$device_id'", 'lgsmarthinq');
+            return Null;
+        }
+        if ($this->child_lock_on($device_id, 'start_smart_mode')) {
+            return Null;
+        }
+        $this->wake_up_and_wait($device);
+        return $this->api->start_smart_mode($device, $mode);
     }
 
     /**
@@ -441,7 +518,7 @@ class LGsmartthinq extends module
         $device = new stdClass;
         foreach ($fields as $property => $value) {
             $values = SQLSelectOne("SELECT * FROM lgsmarthinq_values WHERE DEVICE_ID = $device_id AND TITLE = '$property'");
-            $device->$property = $values['VALUE'];
+            $device->$property = $values['VALUE'] ?? Null;
         }
         return $device;
     }
@@ -479,6 +556,19 @@ class LGsmartthinq extends module
         }
     }
 
+    # Сколько опросов подряд устройство должно отсутствовать в списке аккаунта LG, чтобы считать его пропавшим
+    const MISSING_CYCLES = 3;
+
+    # Свойства устройства из БД: TITLE => строка (нужно set_device_property, иначе он вставляет дубли)
+    function device_props($device_id)
+    {
+        $props = array();
+        foreach ((array)SQLSelect("SELECT * FROM lgsmarthinq_values WHERE DEVICE_ID='$device_id'") as $row) {
+            $props[$row['TITLE']] = $row;
+        }
+        return $props;
+    }
+
     function processCycle()
     {
         $this->getConfig();
@@ -493,7 +583,6 @@ class LGsmartthinq extends module
         } else {
             $devices = $this->api->get_devices(); # получение устройств с api
             foreach ($devices as $device) {
-				//debmes($device, 'lgsmarthinq');
                 $device_id = $this->getMJDDeviceId($device);
                 if (!$device_id) {
                     $device_id = $this->addDevice2MJD($device);
@@ -505,63 +594,74 @@ class LGsmartthinq extends module
                     }
                 }
                 if ($device_id) {
-					$values = SQLSelect("SELECT * FROM lgsmarthinq_values WHERE DEVICE_ID='$device_id'");
-					//debmes($values, 'lgsmarthinq');
-                    foreach($values as $val){
-                        $prop[$val['TITLE']] = $val;
-                    }
-                    $snapshot = $device->snapshot;
+                    $this->api->save_device_localization($device);
+                    $prop = $this->device_props($device_id);
+                    $snapshot = $device->snapshot ?? Null;
                     $prop_to_update = array();
                     foreach ($device as $key => $value) {
                         $prop_to_update[$key] = $value;
                     }
                     if (isset($snapshot)) {
-                        $washer_dryer_snapshot = $snapshot->washerDryer;
+                        $washer_dryer_snapshot = $snapshot->washerDryer ?? Null;
                         if(isset($washer_dryer_snapshot)){
                             foreach ($washer_dryer_snapshot as $key => $value){
                                 $prop_to_update[$key] = $value;
                             }
                         }
                     }
-                    if (isset($device) && $device->deviceState != 'D') { # $device->deviceState == 'E' значит включена
-                        $workId = $this->api->monitor_start($device->deviceId);
-                        if ($this->api->get_last_error_code() == '0009') {
-                            $error_message = $this->api->get_last_error_message();
+                    if (isset($device) && ($device->deviceState ?? Null) != 'D') { # $device->deviceState == 'E' значит включена
+                        $decoded_properties = $this->api->read_device_state($device);
+                        $error_code = $this->api->get_state_error_code();
+                        if ($error_code !== Null) {
+                            $error_message = "[$error_code] " . $this->api->return_code_message($error_code);
                             debmes("device_id=$device_id (deviceId=$device->deviceId): $error_message, опрос состояния пропущен", 'lgsmarthinq');
                             $prop_to_update['ApiError'] = $error_message;
                         } else {
-                            $try = 0;
-                            $exit_flag = False;
-                            $decoded_properties = array();
-                            do {
-                                $data = $this->api->monitor_result($device->deviceId);
-                                $encoded_properties = $data->returnData ?? Null;
-                                if ($encoded_properties) {
-                                    $decoded_properties = $this->api->decode_data($device, $encoded_properties);
-                                    break;
-                                }
-                                $try = $try + 1;
-                                sleep(1);
-                            } while ($try < 5);
-                            if ($decoded_properties) {
-                                foreach ($decoded_properties as $key => $value) {
-                                    //print_r($key);
-                                    //print_r($value);
-                                    //echo $key . " => " . $value . "\n";
-                                    //debmes($key . " => " . $value, 'lgsmarthinq');
-                                    $prop_to_update[$key] = $value;
-                                }
+                            foreach ((array)$decoded_properties as $key => $value) {
+                                $prop_to_update[$key] = $value;
                             }
-                            $this->api->monitor_stop($device->deviceId);
                             $prop_to_update['ApiError'] = '';
                         }
                     }
+                    $prop_to_update['MissingCount'] = 0;
                     foreach ($prop_to_update as $key => $value) {
-                        //debmes($key.' => '.$value, 'lgsmarthinq');
                         $this->set_device_property($device_id, $key, $value, $prop);
                     }
-
                 }
+            }
+            $this->flag_missing_devices($devices);
+        }
+    }
+
+    # Устройства из БД, которых давно нет в списке аккаунта LG (удалены/перепривязаны, смена deviceId):
+    # после MISSING_CYCLES опросов подряд получают ApiError, чтобы это было видно на вкладке "Данные".
+    function flag_missing_devices($api_devices)
+    {
+        $seen = array();
+        foreach ((array)$api_devices as $api_device) {
+            if (!empty($api_device->deviceId)) {
+                $seen[$api_device->deviceId] = true;
+            }
+        }
+        if (!$seen) {
+            return;
+        }
+        foreach ((array)SQLSelect("SELECT * FROM lgsmarthinq_devices") as $row) {
+            if (isset($seen[$row['DEVICE_ID']]) || ($row['MAC'] !== '' && isset($seen[$row['MAC']]))) {
+                continue;
+            }
+            if ($row['DEVICE_ID'] === '' && $row['MAC'] === '') {
+                continue;
+            }
+            $prop = $this->device_props($row['ID']);
+            $count = (int)($prop['MissingCount']['VALUE'] ?? 0) + 1;
+            $this->set_device_property($row['ID'], 'MissingCount', $count, $prop);
+            if ($count >= self::MISSING_CYCLES) {
+                $message = 'Устройство отсутствует в аккаунте LG (удалено или перепривязано в приложении ThinQ)';
+                if ($count == self::MISSING_CYCLES) {
+                    debmes("device_id=" . $row['ID'] . " (deviceId=" . $row['DEVICE_ID'] . "): $message", 'lgsmarthinq');
+                }
+                $this->set_device_property($row['ID'], 'ApiError', $message, $prop);
             }
         }
     }
@@ -702,7 +802,7 @@ EOD;
             debmes($e->getMessage(), 'lgsmarthinq');
             $values = Null;
         }
-        if (isset($values)) {
+        if (!empty($values['ID'])) {
             $values['DEVICE_ID'] = $device->deviceId;
             $values['UPDATED'] = date('Y-m-d H:i:s');
             SQLUpdate('lgsmarthinq_devices', $values);
@@ -717,8 +817,8 @@ EOD;
         if (!$id && $device->deviceId) {
             $values = array(
                 'DEVICE_ID' => $device->deviceId,
-                'TITLE' => $device->alias,
-                'IMAGE' => $device->smallImageUrl,
+                'TITLE' => $device->alias ?? '',
+                'IMAGE' => $device->smallImageUrl ?? '',
                 'UPDATED' => date('Y-m-d H:i:s'),
             );
             SQLInsert('lgsmarthinq_devices', $values);
@@ -730,7 +830,7 @@ EOD;
     function get_device_property($id, $property)
     {
         $values = SQLSelectOne("SELECT * FROM lgsmarthinq_values WHERE DEVICE_ID='$id' and TITLE='$property'");
-        $result = $values['VALUE'];
+        $result = $values['VALUE'] ?? Null;
         return $result;
     }
 
@@ -772,7 +872,7 @@ EOD;
 			}
         } else {
 			$device_values = SQLSelectOne("SELECT * FROM lgsmarthinq_devices WHERE ID='$id'");
-			$device_linked_object = $device_values['LINKED_OBJECT'];
+			$device_linked_object = $device_values['LINKED_OBJECT'] ?? Null;
             $values = array(
                 'TITLE' => $property,
                 'DEVICE_ID' => $id,

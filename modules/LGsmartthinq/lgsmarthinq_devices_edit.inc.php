@@ -10,12 +10,31 @@ $rec = SQLSelectOne("SELECT * FROM $table_name WHERE ID='$id'");
 
 global $wash_action;
 global $wash_course;
-if ($rec['ID'] && $wash_action == 'start') {
-    $this->start_wash($rec['ID'], $wash_course);
-    $out['WASH_RESULT'] = 'started';
-} else if ($rec['ID'] && $wash_action == 'stop') {
-    $this->stop_wash($rec['ID']);
-    $out['WASH_RESULT'] = 'stopped';
+if ($rec['ID']) {
+    if ($wash_action == 'start') {
+        $this->start_wash($rec['ID'], $wash_course);
+        $out['WASH_RESULT'] = 'started';
+    } else if ($wash_action == 'stop') {
+        $this->stop_wash($rec['ID']);
+        $out['WASH_RESULT'] = 'stopped';
+    } else if ($wash_action == 'wake') {
+        $this->wake_up_device($rec['ID']);
+        $out['WASH_RESULT'] = 'woken';
+    } else if ($wash_action == 'smart') {
+        $this->start_smart_mode($rec['ID']);
+        $out['WASH_RESULT'] = 'smart';
+    } else if ($wash_action == 'probe') {
+        require_once(__DIR__ . '/LGHelp.php');
+        $probe = $this->probe_device($rec['ID']);
+        $out['PROBE_RESULT'] = $probe ? LGHelp::esc(implode("\n\n", $probe)) : '';
+        $out['WASH_RESULT'] = 'probed';
+    }
+    if ($this->tab == '') {
+        require_once(__DIR__ . '/LGHelp.php');
+        $device_type = $this->get_device_property($rec['ID'], 'deviceType');
+        $out['COURSE_OPTIONS'] = LGHelp::course_options($device_type);
+        $out['HAS_SMART_MODE'] = LGHelp::has_smart_mode($device_type) ? 1 : 0;
+    }
 }
 
 if ($this->mode == 'update') {
@@ -128,6 +147,10 @@ if ($this->tab == 'data') {
         }
     }
     $out['PROPERTIES'] = $properties;
+}
+if ($this->tab == 'help' && $rec['ID']) {
+    require_once(__DIR__ . '/LGHelp.php');
+    $out['HELP_HTML'] = LGHelp::render($rec['ID'], $this->get_device_property($rec['ID'], 'deviceType'));
 }
 if (is_array($rec)) {
     foreach ($rec as $k => $v) {
