@@ -172,7 +172,7 @@ class LGsmartthinq extends module
             $this->saveConfig();
             $this->redirect("?");
         }
-        if (isset($this->data_source) && !$_GET['data_source'] && !$_POST['data_source']) {
+        if (isset($this->data_source) && empty($_GET['data_source']) && empty($_POST['data_source'])) {
             $out['SET_DATASOURCE'] = 1;
         }
         if ($this->data_source == 'lgsmarthinq_devices' || $this->data_source == '') {
@@ -187,7 +187,7 @@ class LGsmartthinq extends module
                 $this->redirect("?data_source=lgsmarthinq_devices");
             }
         }
-        if (isset($this->data_source) && !$_GET['data_source'] && !$_POST['data_source']) {
+        if (isset($this->data_source) && empty($_GET['data_source']) && empty($_POST['data_source'])) {
             $out['SET_DATASOURCE'] = 1;
         }
         if ($this->data_source == 'lgsmarthinq_values') {
@@ -523,7 +523,7 @@ class LGsmartthinq extends module
                         $decoded_properties = array();
                         do {
                             $data = $this->api->monitor_result($device->deviceId);
-                            $encoded_properties = $data->returnData;
+                            $encoded_properties = $data->returnData ?? Null;
                             if ($encoded_properties) {
                                 $decoded_properties = $this->api->decode_data($device, $encoded_properties);
                                 break;
