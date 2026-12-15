@@ -359,7 +359,7 @@ test('LGHelp: подписи - словарь LG, двойники букв, п�
 test('LGHelp: умные курсы по категориям, список для карточки, умный режим, примеры', function () {
     $html = LGHelp::render(7, '201');
     foreach (array('<optgroup label="Дом и семья">', '<optgroup label="Спорт и досуг">', '<optgroup label="Уход за тканями">',
-        'курс по умолчанию: <b>1</b>', 'Паузы и продолжения', 'start_smart_mode&quot;, array(7, &#039;MODE020&#039;)', 'start_wash&quot;, array(7, 1)') as $needle) {
+        'курс по умолчанию: <b>1</b>', 'Отдельных действий &laquo;пауза&raquo;', 'машинка переходит в состояние <code>PAUSE</code>', 'start_smart_mode&quot;, array(7, &#039;MODE020&#039;)', 'start_wash&quot;, array(7, 1)') as $needle) {
         check(strpos($html, $needle) !== false, "в справке нет: $needle");
     }
     $options = LGHelp::course_options('201');
@@ -467,6 +467,72 @@ test('start_smart_mode и команда StartSmartMode / Start через св�
         $module->propertySetHandle('washer', 'command', $command);
         $calls = control_calls($module->api);
         same($calls[count($calls) - 1], array('Start', $expected), "команда $command");
+    }
+});
+
+# мониторинг машинки на паузе: State=2, Course=7, Wash=3, Spin=7, Temp=4, Rinse=1, Option1=64, Option2=3
+function paused_monitor($api, $overrides = array())
+{
+    $map = $overrides + array(0 => 2, 5 => 7, 7 => 3, 8 => 7, 9 => 4, 10 => 1, 14 => 64, 15 => 3); # слева приоритет
+    $api->routes['rtiMon'] = array(array('returnCd' => '0000', 'workId' => 'W'));
+    $api->routes['rtiResult'] = array(array('returnCd' => '0000', 'workList' => array('returnData' => TestAPI::bytes_from($map))));
+}
+
+test('pause_wash / resume_wash: пауза = Stop, продолжение = Start из мониторинга с InitialBit=0', function () {
+    $module = test_module();
+    $id = test_seed_device();
+    monitor_ok($module->api);
+    $module->pause_wash($id);
+    same(control_calls($module->api), array(array('Stop', null)), 'pause_wash шлёт OperationStop');
+
+    $module = test_module();
+    $id = test_seed_device(array('ChildLock' => '@CP_ON_EN_W'));
+    $module->pause_wash($id);
+    same(count($module->api->requests), 0, 'защита от детей: как в приложении, ничего не шлём');
+
+    $module = test_module();
+    $id = test_seed_device();
+    paused_monitor($module->api);
+    $module->resume_wash($id);
+    same(control_calls($module->api), array(array('Start', array(7, 3, 7, 4, 1, 0, 0, 0, 0, 64, 2, 0, 0, 0))),
+        'Start с параметрами текущей программы; Option2 3 -> 2 (InitialBit сброшен, RemoteStart сохранён); WakeUp не нужен');
+
+    $module = test_module();
+    $id = test_seed_device();
+    paused_monitor($module->api, array(5 => 0, 20 => 75, 15 => 131, 12 => 4, 13 => 30));
+    $module->resume_wash($id);
+    same(control_calls($module->api)[0][1], array(0, 3, 7, 4, 1, 0, 4, 30, 0, 64, 130, 0, 75, 0), 'умный курс и отложенное время копируются как есть, Option2 131 -> 130');
+});
+
+test('resume_wash: не на паузе, нет данных, ChildLock - ничего не отправляется', function () {
+    foreach (array(6 => 'идёт стирка', 1 => 'начальное состояние', 0 => 'выключена') as $state => $why) {
+        $module = test_module();
+        $id = test_seed_device();
+        paused_monitor($module->api, array(0 => $state));
+        $module->resume_wash($id);
+        same(count($module->api->requests_to('rtiControl')), 0, "State=$state ($why): Start не отправляется");
+        check(strpos(implode("\n", $GLOBALS['TEST_LOG']), 'не на паузе') !== false, 'причина в логе');
+    }
+    $module = test_module();
+    $id = test_seed_device();
+    $module->api->routes['rtiMon'] = array(array('returnCd' => '0106'));
+    $module->resume_wash($id);
+    same(count($module->api->requests_to('rtiControl')), 0, 'устройство не в сети');
+    $module = test_module();
+    $id = test_seed_device(array('ChildLock' => '@CP_ON_EN_W'));
+    paused_monitor($module->api);
+    $module->resume_wash($id);
+    same(count($module->api->requests), 0, 'ChildLock: запросов нет вообще');
+});
+
+test('команды Pause и Resume через связанное свойство', function () {
+    foreach (array('Pause' => 'Stop', 'Resume' => 'Start') as $command => $expected) {
+        $module = test_module();
+        $id = test_seed_device();
+        SQLInsert('lgsmarthinq_values', array('TITLE' => 'command', 'DEVICE_ID' => $id, 'LINKED_OBJECT' => 'washer', 'LINKED_PROPERTY' => 'command', 'LINKED_METHOD' => ''));
+        paused_monitor($module->api);
+        $module->propertySetHandle('washer', 'command', $command);
+        same(control_calls($module->api)[0][0], $expected, "$command -> $expected");
     }
 });
 

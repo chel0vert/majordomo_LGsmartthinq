@@ -17,6 +17,12 @@ if ($rec['ID']) {
     } else if ($wash_action == 'stop') {
         $this->stop_wash($rec['ID']);
         $out['WASH_RESULT'] = 'stopped';
+    } else if ($wash_action == 'pause') {
+        $this->pause_wash($rec['ID']);
+        $out['WASH_RESULT'] = 'paused';
+    } else if ($wash_action == 'resume') {
+        $this->resume_wash($rec['ID']);
+        $out['WASH_RESULT'] = 'resumed';
     } else if ($wash_action == 'wake') {
         $this->wake_up_device($rec['ID']);
         $out['WASH_RESULT'] = 'woken';

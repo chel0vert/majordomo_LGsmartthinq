@@ -54,6 +54,7 @@ class LGAPI
     private $config_memo = array();
     private $state_error_code = Null;
     const STANDBY_ON = '@CP_ON_EN_W';
+    const STATE_PAUSE = '@WM_STATE_PAUSE_W';
 
     function __construct($country, $language, $redirected_url=Null)
     {
@@ -893,24 +894,70 @@ class LGAPI
      */
     function read_device_state($device, $tries = 5)
     {
+        $encoded = $this->read_device_bytes($device, $tries);
+        return $encoded === Null ? Null : $this->decode_data($device, $encoded);
+    }
+
+    # То же, но сырые данные мониторинга (base64) без расшифровки
+    function read_device_bytes($device, $tries = 5)
+    {
         $this->state_error_code = Null;
         $work_id = $this->monitor_start($device->deviceId);
         if (!$work_id) {
             $this->state_error_code = $this->last_error_code;
             return Null;
         }
-        $decoded = Null;
+        $encoded = Null;
         for ($i = 0; $i < $tries; $i++) {
             $data = $this->monitor_result($device->deviceId);
             $encoded = $data->returnData ?? Null;
             if ($encoded) {
-                $decoded = $this->decode_data($device, $encoded);
                 break;
             }
+            $encoded = Null;
             $this->pause(1);
         }
         $this->monitor_stop($device->deviceId);
-        return $decoded;
+        return $encoded;
+    }
+
+    /**
+     * Продолжить программу после паузы. В приложении LG это Start в состоянии PAUSE с параметрами текущего курса
+     * и InitialBit=0 (InitialBit=1 - начало нового цикла). Параметры берутся из того, что машинка сама сообщает
+     * в мониторинге (байты по Monitoring.protocol -> слоты шаблона OperationStart.data). Только из состояния PAUSE.
+     */
+    function resume_program($device)
+    {
+        $encoded = $this->read_device_bytes($device);
+        if ($encoded === Null) {
+            debmes("resume_program: нет данных мониторинга устройства deviceId='$device->deviceId'", 'lgsmarthinq');
+            return Null;
+        }
+        $state = $this->decode_data($device, $encoded);
+        if (($state['State'] ?? Null) !== self::STATE_PAUSE) {
+            debmes("resume_program: устройство не на паузе (State=" . ($state['State'] ?? '?') . "), продолжение не отправляется", 'lgsmarthinq');
+            return Null;
+        }
+        $config = $this->get_device_configuration($device);
+        $template = $config->ControlWifi->action->OperationStart->data ?? '';
+        $offsets = array();
+        foreach (($config->Monitoring->protocol ?? array()) as $field) {
+            $offsets[$field->value] = (int)$field->startByte;
+        }
+        $bytes = base64_decode($encoded);
+        $values = array();
+        preg_match_all('/\{\{(\w+)\}\}/', $template, $matches);
+        foreach (array_unique($matches[1]) as $slot) {
+            $values[$slot] = isset($offsets[$slot]) && isset($bytes[$offsets[$slot]]) ? ord($bytes[$offsets[$slot]]) : 0;
+            if (($config->Value->$slot->type ?? Null) == 'Bit') {
+                foreach ($config->Value->$slot->option as $bit) {
+                    if ($bit->value == 'InitialBit') {
+                        $values[$slot] &= ~(1 << $bit->startbit);
+                    }
+                }
+            }
+        }
+        return $this->start_command($device, 'Control', 'Operation', 'Start', Null, $this->pack_course($device, $values));
     }
 
     function get_state_error_code()

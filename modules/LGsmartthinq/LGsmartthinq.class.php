@@ -286,6 +286,10 @@ class LGsmartthinq extends module
                         $this->start_wash($device_id, $Programm);
                     } else if ($value == 'Stop') {
                         $this->stop_wash($device_id);
+                    } else if ($value == 'Pause') {
+                        $this->pause_wash($device_id);
+                    } else if ($value == 'Resume') {
+                        $this->resume_wash($device_id);
                     } else if ($value == 'StartSmartMode') {
                         $this->start_smart_mode($device_id);
                     } else if ($value == 'WakeUp') {
@@ -441,6 +445,45 @@ class LGsmartthinq extends module
         }
         $this->wake_up_and_wait($device);
         return $this->api->start_smart_mode($device, $mode);
+    }
+
+    /**
+     * pause_wash
+     *
+     * Пауза: приложение LG на кнопку "Пауза" шлёт ту же OperationStop (машинка переходит в состояние PAUSE).
+     * Как и в приложении, при включённой защите от детей команда не отправляется.
+     *
+     * @access public
+     */
+    function pause_wash($device_id)
+    {
+        if ($this->child_lock_on($device_id, 'pause_wash')) {
+            return Null;
+        }
+        return $this->send_simple_command($device_id, 'Operation', 'Stop');
+    }
+
+    /**
+     * resume_wash
+     *
+     * Продолжить после паузы: Start с параметрами текущей программы из мониторинга и InitialBit=0 (не проверено на
+     * реальной машинке). Работает только из состояния PAUSE.
+     *
+     * @access public
+     */
+    function resume_wash($device_id)
+    {
+        $this->getConfig();
+        $this->set_tokens_to_api();
+        $device = $this->getDeviceByID($device_id);
+        if (!$device || !$device->deviceId) {
+            debmes("resume_wash: device not found, device_id='$device_id'", 'lgsmarthinq');
+            return Null;
+        }
+        if ($this->child_lock_on($device_id, 'resume_wash')) {
+            return Null;
+        }
+        return $this->api->resume_program($device);
     }
 
     /**

@@ -39,12 +39,16 @@
   [#endif#]
   <button type="submit" name="wash_action" value="start" class="btn btn-success">Старт</button>
   <button type="submit" name="wash_action" value="stop" class="btn btn-danger">Стоп</button>
+  <button type="submit" name="wash_action" value="pause" class="btn btn-warning">Пауза</button>
+  <button type="submit" name="wash_action" value="resume" class="btn btn-primary" title="Работает только из состояния PAUSE">Продолжить</button>
   <button type="submit" name="wash_action" value="wake" class="btn btn-default">Разбудить</button>
   [#if HAS_SMART_MODE#]<button type="submit" name="wash_action" value="smart" class="btn btn-info">Умный режим</button>[#endif#]
   <button type="submit" name="wash_action" value="probe" class="btn btn-default" title="Сырые ответы ThinQ2: состояние сети и история энергопотребления">Диагностика</button>
   <br>
   [#if WASH_RESULT="started"#]<span class="text-success">Команда "старт" отправлена</span>[#endif#]
   [#if WASH_RESULT="stopped"#]<span class="text-success">Команда "стоп" отправлена</span>[#endif#]
+  [#if WASH_RESULT="paused"#]<span class="text-success">Команда "пауза" отправлена</span>[#endif#]
+  [#if WASH_RESULT="resumed"#]<span class="text-success">Команда "продолжить" отправлена (если машинка была на паузе, см. лог)</span>[#endif#]
   [#if WASH_RESULT="woken"#]<span class="text-success">Команда "разбудить" отправлена</span>[#endif#]
   [#if WASH_RESULT="smart"#]<span class="text-success">Команда "умный режим" отправлена</span>[#endif#]
   [#if WASH_RESULT="probed"#]<span class="text-success">Ответы сохранены в LGAPI_probe_*.json рядом с модулем:</span>[#endif#]

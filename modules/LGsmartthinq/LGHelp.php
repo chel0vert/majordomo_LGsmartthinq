@@ -249,6 +249,12 @@ class LGHelp
             if (!$method && isset($smart[$name])) {
                 $method = 'start_smart_mode (режим ' . $smart[$name] . ')';
             }
+            if ($name == 'OperationStop') {
+                $method = 'stop_wash = pause_wash (пауза)';
+            }
+            if ($name == 'OperationStart') {
+                $method = 'start_wash; resume_wash (продолжить из PAUSE)';
+            }
             $call = array_filter(array($action['cmd'] ?? '', $action['cmdOpt'] ?? '', $action['value'] ?? ''), 'strlen');
             $html .= '<tr><td><code>' . self::esc($name) . '</code></td><td>'
                 . ($call ? self::esc(implode(' / ', $call)) : '—')
@@ -263,8 +269,13 @@ class LGHelp
             }
         }
         if (!$has_pause) {
-            $html .= '<p class="help-block">Паузы и продолжения в <code>ControlWifi.action</code> этой модели нет '
-                . '(в приложении они есть только в протоколе ThinQ2) — через модуль они недоступны.</p>';
+            $stop = isset($actions['OperationStop']);
+            $html .= '<p class="help-block">Отдельных действий &laquo;пауза&raquo;/&laquo;продолжить&raquo; в <code>ControlWifi.action</code> '
+                . 'этой модели нет. ' . ($stop ? 'По коду приложения LG кнопка &laquo;Пауза&raquo; отправляет то же <code>OperationStop</code> '
+                . '(в модуле это <code>stop_wash</code> / команда <code>Stop</code>): машинка переходит в состояние <code>PAUSE</code>. '
+                . 'Продолжение в приложении — Start при состоянии <code>PAUSE</code> с параметрами текущего курса и <code>InitialBit=0</code>: '
+                . 'это <code>resume_wash</code> (параметры берутся из того, что машинка сама сообщает в мониторинге; работает только из <code>PAUSE</code>, '
+                . 'на реальной машинке не проверено). <code>start_wash</code> по умолчанию шлёт <code>InitialBit=1</code>, это начало нового цикла.' : '') . '</p>';
         }
         return $html;
     }
@@ -504,8 +515,15 @@ class LGHelp
             $lines[] = '';
         }
         $smart = self::smart_actions($config);
-        foreach (($config['ControlWifi']['action'] ?? array()) as $name => $action) {
+        $actions_all = $config['ControlWifi']['action'] ?? array();
+        foreach ($actions_all as $name => $action) {
             $method = self::$ACTION_METHODS[$name] ?? null;
+            if ($name == 'OperationStop') {
+                $lines[] = 'callMethodSafe("LGsmartthinq.pause_wash", array(' . $device_id . '));  // пауза (та же команда OperationStop)';
+                if (isset($actions_all['OperationStart'])) {
+                    $lines[] = 'callMethodSafe("LGsmartthinq.resume_wash", array(' . $device_id . '));  // продолжить из PAUSE (Start с данными из мониторинга)';
+                }
+            }
             if ($method && $method != 'start_wash') {
                 $lines[] = 'callMethodSafe("LGsmartthinq.' . $method . '", array(' . $device_id . '));  // ' . $name;
             } else if (!$method && isset($smart[$name])) {

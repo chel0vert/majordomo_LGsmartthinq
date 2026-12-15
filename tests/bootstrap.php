@@ -182,6 +182,16 @@ class TestAPI extends LGAPI
         return base64_encode(call_user_func_array('pack', array_merge(array('C*'), $bytes)));
     }
 
+    # данные мониторинга с заданными байтами (индекс => значение), base64
+    static function bytes_from($map, $length = 28)
+    {
+        $bytes = array_fill(0, $length, 0);
+        foreach ($map as $index => $value) {
+            $bytes[$index] = $value;
+        }
+        return base64_encode(call_user_func_array('pack', array_merge(array('C*'), $bytes)));
+    }
+
     function requests_to($segment)
     {
         return array_values(array_filter($this->requests, function ($r) use ($segment) {

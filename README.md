@@ -20,6 +20,8 @@
 sg("washer.command", "Start");          // запустить программу, заданную в washer.Programm
 sg("washer.command", "Stop");           // остановить
 sg("washer.command", "StartSmartMode");   // умный режим из конфига модели (SmartMode), если есть
+sg("washer.command", "Pause");            // пауза: приложение LG шлёт на неё ту же OperationStop (состояние PAUSE)
+sg("washer.command", "Resume");           // продолжить из паузы (Start с данными из мониторинга и InitialBit=0; не проверено на машинке)
 sg("washer.command", "WakeUp");
 sg("washer.command", "Off");
 sg("washer.command", "SetCustomProgramm");   // прописать свою программу без старта
@@ -61,6 +63,8 @@ callMethodSafe("LGsmartthinq.start_wash", array($device_id, $course, array(
 )));
 
 callMethodSafe("LGsmartthinq.stop_wash", array($device_id));
+callMethodSafe("LGsmartthinq.pause_wash", array($device_id));   // = stop_wash, но не шлёт при включённой защите от детей
+callMethodSafe("LGsmartthinq.resume_wash", array($device_id));  // продолжить из PAUSE
 callMethodSafe("LGsmartthinq.start_smart_mode", array($device_id, 'MODE020')); // готовый старт из SmartMode конфига; без 2-го аргумента - первый режим
 callMethodSafe("LGsmartthinq.wake_up_device", array($device_id));
 callMethodSafe("LGsmartthinq.power_off_device", array($device_id));

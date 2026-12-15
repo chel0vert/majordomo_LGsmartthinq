@@ -11,6 +11,8 @@
 указывается внешний <code>LINKED_OBJECT</code>/<code>LINKED_PROPERTY</code>, дальше:</p>
 <pre>sg("washer.command", "Start");          // запустить программу из washer.Programm
 sg("washer.command", "Stop");
+sg("washer.command", "Pause");           // пауза (то же OperationStop, состояние PAUSE)
+sg("washer.command", "Resume");          // продолжить из паузы
 sg("washer.command", "StartSmartMode");      // умный режим из конфига модели (если есть)
 sg("washer.command", "WakeUp");
 sg("washer.command", "Off");
@@ -28,7 +30,7 @@ sg("washer.status", 0);   // = Stop</pre>
 
 <p><b>2. Прямой вызов метода модуля</b> (из сценария/крона/другого модуля, без <code>sg</code>/<code>gg</code>):
 <code>start_wash</code>, <code>stop_wash</code>, <code>wake_up_device</code>, <code>power_off_device</code>,
-<code>set_custom_program</code>, <code>start_smart_mode</code>. Конкретные вызовы с кодами курсов и параметрами этого устройства — в разделе
+<code>set_custom_program</code>, <code>start_smart_mode</code>, <code>pause_wash</code>, <code>resume_wash</code>. Конкретные вызовы с кодами курсов и параметрами этого устройства — в разделе
 &laquo;Примеры вызова&raquo; ниже.</p>
 
 <p><b>3. Кнопка на вкладке &laquo;<#LANG_GENERAL#>&raquo;</b> этой карточки — поле с кодом
