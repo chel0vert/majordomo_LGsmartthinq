@@ -518,29 +518,36 @@ class LGsmartthinq extends module
                     }
                     if (isset($device) && $device->deviceState != 'D') { # $device->deviceState == 'E' значит включена
                         $workId = $this->api->monitor_start($device->deviceId);
-                        $try = 0;
-                        $exit_flag = False;
-                        $decoded_properties = array();
-                        do {
-                            $data = $this->api->monitor_result($device->deviceId);
-                            $encoded_properties = $data->returnData ?? Null;
-                            if ($encoded_properties) {
-                                $decoded_properties = $this->api->decode_data($device, $encoded_properties);
-                                break;
+                        if ($this->api->get_last_error_code() == '0009') {
+                            $error_message = $this->api->get_last_error_message();
+                            debmes("device_id=$device_id (deviceId=$device->deviceId): $error_message, опрос состояния пропущен", 'lgsmarthinq');
+                            $prop_to_update['ApiError'] = $error_message;
+                        } else {
+                            $try = 0;
+                            $exit_flag = False;
+                            $decoded_properties = array();
+                            do {
+                                $data = $this->api->monitor_result($device->deviceId);
+                                $encoded_properties = $data->returnData ?? Null;
+                                if ($encoded_properties) {
+                                    $decoded_properties = $this->api->decode_data($device, $encoded_properties);
+                                    break;
+                                }
+                                $try = $try + 1;
+                                sleep(1);
+                            } while ($try < 5);
+                            if ($decoded_properties) {
+                                foreach ($decoded_properties as $key => $value) {
+                                    //print_r($key);
+                                    //print_r($value);
+                                    //echo $key . " => " . $value . "\n";
+                                    //debmes($key . " => " . $value, 'lgsmarthinq');
+                                    $prop_to_update[$key] = $value;
+                                }
                             }
-                            $try = $try + 1;
-                            sleep(1);
-                        } while ($try < 5);
-                        if ($decoded_properties) {
-                            foreach ($decoded_properties as $key => $value) {
-                                //print_r($key);
-                                //print_r($value);
-                                //echo $key . " => " . $value . "\n";
-                                //debmes($key . " => " . $value, 'lgsmarthinq');
-                                $prop_to_update[$key] = $value;
-                            }
+                            $this->api->monitor_stop($device->deviceId);
+                            $prop_to_update['ApiError'] = '';
                         }
-                        $this->api->monitor_stop($device->deviceId);
                     }
                     foreach ($prop_to_update as $key => $value) {
                         //debmes($key.' => '.$value, 'lgsmarthinq');
