@@ -353,6 +353,7 @@ class LGsmartthinq extends module
         }
         $device->Course = $course;
         $device->Programm = $course; #FIXME надо придумать как передавать программу стирки
+        $this->api->start_command($device, 'Control', 'Operation', 'WakeUp', Null); # будим машинку перед стартом программы
         if ($params) {
             $this->api->update_course_command($device, $params);
         }
@@ -424,12 +425,12 @@ class LGsmartthinq extends module
     function getDeviceByID($device_id)
     {
         $fields = array(
-            deviceId => Null,
-            modelJsonUrl => Null,
-            deviceType => Null,
-            langPackModelUri => Null,
-            langPackProductTypeUri => Null,
-            Course => Null,
+            'deviceId' => Null,
+            'modelJsonUrl' => Null,
+            'deviceType' => Null,
+            'langPackModelUri' => Null,
+            'langPackProductTypeUri' => Null,
+            'Course' => Null,
         );
         $device = new stdClass;
         foreach ($fields as $property => $value) {
