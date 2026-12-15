@@ -90,6 +90,9 @@ Redirected url*:
   <li[#if TAB="data"#] class="active"[#endif#]>
    <a href="?data_source=<#DATA_SOURCE#>&view_mode=<#VIEW_MODE#>&id=<#ID#>&tab=data">&#060#LANG_DATA#&#062</a>
   </li>
+  <li[#if TAB="help"#] class="active"[#endif#]>
+   <a href="?data_source=<#DATA_SOURCE#>&view_mode=<#VIEW_MODE#>&id=<#ID#>&tab=help">Описание работы</a>
+  </li>
 </ul>
 &nbsp;<br/>
    [#endif ID#]
@@ -98,6 +101,9 @@ Redirected url*:
    [#endif TAB#]
    [#if TAB="data"#]
     [#inc lgsmarthinq_devices_edit_data.html#]
+   [#endif TAB#]
+   [#if TAB="help"#]
+    [#inc lgsmarthinq_devices_help.html#]
    [#endif TAB#]
  [#endif VIEW_MODE#]
  <!-- / table lgsmarthinq_devices edit -->

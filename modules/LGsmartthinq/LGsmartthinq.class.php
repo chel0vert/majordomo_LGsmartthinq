@@ -276,24 +276,20 @@ class LGsmartthinq extends module
                 $values = $properties[$i];
                 $linked_object = $values['LINKED_OBJECT'];
                 $linked_method = $values['LINKED_METHOD'];
+                $device_id = $values['DEVICE_ID'];
                 $Programm = gg("$linked_object.Programm");
-                $device = $this->getDeviceByID($values['DEVICE_ID']);
-                $device->Programm = $Programm; #FIXME надо придумать как передавать программу стирки
-                #debmes($device, 'lgsmarthinq');
                 #debmes("property: $property value: $value", 'lgsmarthinq');
                 if ($property == 'command') {
                     if ($value == 'Start' && $Programm >= 0) {
-                        $device->Course = $Programm;
-                        $this->api->start_command($device, 'Control', 'Operation', 'Start');
+                        $this->start_wash($device_id, $Programm);
                     } else if ($value == 'Stop') {
-                        $this->api->start_command($device, 'Control', 'Operation', 'Stop');
+                        $this->stop_wash($device_id);
                     } else if ($value == 'WakeUp') {
-                        $this->api->start_command($device, 'Control', 'Operation', 'WakeUp');
+                        $this->wake_up_device($device_id);
                     } else if ($value == 'Off') {
-                        $this->api->start_command($device, 'Control', 'Power', 'Off');
+                        $this->power_off_device($device_id);
                     } else if ($value == 'SetCustomProgramm' || $value == 'StartCustomProgramm') {
-                        #debmes($device, 'lgsmarthinq');
-                        $device->Course = $Programm; # значение=3 у стиральной машинке F2J7HSR2S = Моя программа
+                        # значение=3 у стиральной машинке F2J7HSR2S = Моя программа
                         $params = array(
                             'Course' => $Programm,
                             'Wash' => gg("$linked_object.SetWash"),#0,
@@ -307,19 +303,17 @@ class LGsmartthinq extends module
                             'Option2' => gg("$linked_object.SetOption2"),#0,
                             'SmartCourse' => gg("$linked_object.SetSmartCourse"),#0,
                         );
-                        #debmes($params, 'lgsmarthinq');
-                        $data = $this->api->update_course_command($device, $params);
                         if ($value == 'StartCustomProgramm') {
-                            $device->Programm = Null;
-                            $this->api->start_command($device, 'Control', 'Operation', 'Start', $params);
+                            $this->start_wash($device_id, $Programm, $params);
+                        } else {
+                            $this->set_custom_program($device_id, $Programm, $params);
                         }
                     }
                 } else if ($property == 'status') {
                     if ($value == 1 && $Programm >= 0) {
-                        $device->Course = $Programm;
-                        $this->api->start_command($device, 'Control', 'Operation', 'Start');
+                        $this->start_wash($device_id, $Programm);
                     } else if ($value == 0) {
-                        $this->api->start_command($device, 'Control', 'Operation', 'Stop');
+                        $this->stop_wash($device_id);
                     }
                 }
 
@@ -328,6 +322,103 @@ class LGsmartthinq extends module
                 }
             }
         }
+    }
+
+    /**
+     * start_wash
+     *
+     * Публичная точка входа для запуска стирки по device_id: можно звать из сценариев,
+     * consoles, callMethodSafe("LGsmartthinq.start_wash", ...), а не только через
+     * связанное свойство объекта (см. propertySetHandle).
+     * Если $params не задан - стартует $course с параметрами курса по умолчанию.
+     * Если $params задан - предварительно прописывает кастомную программу (see update_course_command).
+     *
+     * @access public
+     */
+    function start_wash($device_id, $course = Null, $params = Null)
+    {
+        $this->getConfig();
+        $this->set_tokens_to_api();
+        $device = $this->getDeviceByID($device_id);
+        if (!$device || !$device->deviceId) {
+            debmes("start_wash: device not found, device_id='$device_id'", 'lgsmarthinq');
+            return Null;
+        }
+        if (!isset($course) || $course === '') {
+            $course = $device->Course;
+        }
+        if (!isset($course) || $course === '') {
+            debmes("start_wash: no program (course) specified for device_id='$device_id'", 'lgsmarthinq');
+            return Null;
+        }
+        $device->Course = $course;
+        $device->Programm = $course; #FIXME надо придумать как передавать программу стирки
+        if ($params) {
+            $this->api->update_course_command($device, $params);
+        }
+        return $this->api->start_command($device, 'Control', 'Operation', 'Start', $params);
+    }
+
+    /**
+     * stop_wash
+     *
+     * @access public
+     */
+    function stop_wash($device_id)
+    {
+        return $this->send_simple_command($device_id, 'Operation', 'Stop');
+    }
+
+    /**
+     * wake_up_device
+     *
+     * @access public
+     */
+    function wake_up_device($device_id)
+    {
+        return $this->send_simple_command($device_id, 'Operation', 'WakeUp');
+    }
+
+    /**
+     * power_off_device
+     *
+     * @access public
+     */
+    function power_off_device($device_id)
+    {
+        return $this->send_simple_command($device_id, 'Power', 'Off');
+    }
+
+    /**
+     * set_custom_program
+     *
+     * Прописывает кастомную программу (курс "Моя программа") без запуска.
+     *
+     * @access public
+     */
+    function set_custom_program($device_id, $course, $params = array())
+    {
+        $this->getConfig();
+        $this->set_tokens_to_api();
+        $device = $this->getDeviceByID($device_id);
+        if (!$device || !$device->deviceId) {
+            debmes("set_custom_program: device not found, device_id='$device_id'", 'lgsmarthinq');
+            return Null;
+        }
+        $device->Course = $course;
+        return $this->api->update_course_command($device, $params);
+    }
+
+    function send_simple_command($device_id, $command, $value)
+    {
+        $this->getConfig();
+        $this->set_tokens_to_api();
+        $device = $this->getDeviceByID($device_id);
+        if (!$device || !$device->deviceId) {
+            debmes("send_simple_command: device not found, device_id='$device_id'", 'lgsmarthinq');
+            return Null;
+        }
+        return $this->api->start_command($device, 'Control', $command, $value, Null);
     }
 
     function getDeviceByID($device_id)

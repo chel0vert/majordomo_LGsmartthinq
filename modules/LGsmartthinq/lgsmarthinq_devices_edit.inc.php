@@ -7,6 +7,17 @@ if ($this->owner->name == 'panel') {
 }
 $table_name = 'lgsmarthinq_devices';
 $rec = SQLSelectOne("SELECT * FROM $table_name WHERE ID='$id'");
+
+global $wash_action;
+global $wash_course;
+if ($rec['ID'] && $wash_action == 'start') {
+    $this->start_wash($rec['ID'], $wash_course);
+    $out['WASH_RESULT'] = 'started';
+} else if ($rec['ID'] && $wash_action == 'stop') {
+    $this->stop_wash($rec['ID']);
+    $out['WASH_RESULT'] = 'stopped';
+}
+
 if ($this->mode == 'update') {
     $ok = 1;
     // step: default
