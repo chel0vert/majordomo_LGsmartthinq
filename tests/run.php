@@ -1,0 +1,672 @@
+<?php
+# Запуск: php tests/run.php [подстрока имени теста]
+# Без зависимостей (PHPUnit не нужен). Любое предупреждение/deprecated PHP считается падением теста.
+
+require __DIR__ . '/bootstrap.php';
+
+set_error_handler(function ($errno, $message, $file, $line) {
+    if (!(error_reporting() & $errno)) {
+        return false;
+    }
+    throw new ErrorException($message, 0, $errno, $file, $line);
+});
+
+$TESTS = array();
+function test($name, $fn)
+{
+    $GLOBALS['TESTS'][$name] = $fn;
+}
+
+function check($condition, $message)
+{
+    if (!$condition) {
+        throw new Exception($message);
+    }
+}
+
+function same($actual, $expected, $message)
+{
+    if ($actual !== $expected) {
+        throw new Exception($message . "\n    ожидалось: " . json_encode($expected, JSON_UNESCAPED_UNICODE) . "\n    получено:  " . json_encode($actual, JSON_UNESCAPED_UNICODE));
+    }
+}
+
+function bytes($b64)
+{
+    return $b64 === null || $b64 === '' ? $b64 : array_values(unpack('C*', base64_decode($b64)));
+}
+
+function monitor_ok($api, $state = 0, $standby = 0)
+{
+    $api->routes['rtiMon'] = array(array('returnCd' => '0000', 'workId' => 'W'));
+    $api->routes['rtiResult'] = array(array('returnCd' => '0000', 'workList' => array('returnData' => TestAPI::state_bytes($state, $standby))));
+}
+
+function control_calls($api)
+{
+    $calls = array();
+    foreach ($api->requests_to('rtiControl') as $r) {
+        $calls[] = array($r[1]['value'], isset($r[1]['data']) && $r[1]['data'] !== '' ? bytes($r[1]['data']) : null);
+    }
+    return $calls;
+}
+
+function segments($api)
+{
+    return array_map(function ($r) {
+        return $r[0];
+    }, $api->requests);
+}
+
+# ------------------------------------------------------------ данные курсов по шаблону
+
+test('build_course_params: обычные курсы и флаги курса -> Option1', function () {
+    $api = new TestAPI('RU', 'ru-RU');
+    $dev = test_device();
+    same(bytes($api->make_start_programm($dev, 7, null)), array(7, 3, 7, 4, 1, 0, 0, 0, 0, 0, 3, 0, 0, 0), 'курс 7');
+    same(bytes($api->make_start_programm($dev, 6, null)), array(6, 3, 7, 6, 1, 0, 0, 0, 0, 64, 3, 0, 0, 0), 'курс 6: PreWash=1 -> бит 6');
+    same(bytes($api->make_start_programm($dev, 10, null)), array(10, 3, 255, 6, 1, 0, 0, 0, 0, 128, 3, 0, 0, 0), 'курс 10: Steam=1 -> бит 7');
+});
+
+test('build_course_params: умный курс - Course=базовый, SmartCourse=id', function () {
+    $api = new TestAPI('RU', 'ru-RU');
+    $dev = test_device();
+    same(bytes($api->make_start_programm($dev, 75, null)), array(27, 3, 5, 4, 1, 0, 0, 0, 0, 0, 3, 0, 75, 0), 'Wool');
+    same(bytes($api->make_start_programm($dev, 51, null)), array(17, 3, 7, 6, 1, 0, 0, 0, 0, 80, 3, 0, 51, 0), 'Baby: PreWash+MedicRinse');
+});
+
+test('build_course_params: явные параметры и неизвестный курс', function () {
+    $api = new TestAPI('RU', 'ru-RU');
+    $dev = test_device();
+    same(bytes($api->make_start_programm($dev, 75, array('Course' => 75, 'SmartCourse' => 0, 'SpinSpeed' => 9))),
+        array(27, 3, 9, 4, 1, 0, 0, 0, 0, 0, 3, 0, 75, 0), 'Course/SmartCourse из params игнорируются, SpinSpeed переопределён');
+    same(bytes($api->make_start_programm($dev, 7, array('Option1' => 3)))[9], 3, 'Option1 байтом');
+    same(bytes($api->make_start_programm($dev, 7, array('Steam' => 1, 'TurboWash' => 1)))[9], 129, 'флаги по именам');
+    same(bytes($api->make_start_programm($dev, 7, array('Option2' => 0)))[10], 0, 'явный Option2=0');
+    same($api->make_start_programm($dev, 7, array('Reserve_Time_H' => 5, 'Reserve_Time_M' => 30)) !== null, true, 'отложенный старт собирается');
+    same($api->make_start_programm($dev, 99, null), null, 'неизвестный курс');
+});
+
+test('start_smart_mode: данные берутся из ControlWifi по SmartMode', function () {
+    $api = new TestAPI('RU', 'ru-RU');
+    monitor_ok($api);
+    $api->start_smart_mode(test_device());
+    same(control_calls($api), array(array('Start', array(1, 3, 255, 4, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0))), 'MODE020Start');
+    $api->requests = array();
+    same($api->start_smart_mode(test_device(), 'NOPE'), null, 'нет режима');
+    same(count($api->requests), 0, 'неизвестный режим ничего не отправляет');
+});
+
+# ------------------------------------------------------------ разбор данных мониторинга
+
+function decode_bytes($api, $set)
+{
+    $bytes = array_fill(0, 28, 0);
+    foreach ($set as $index => $value) {
+        $bytes[$index] = $value;
+    }
+    return $api->decode_data(test_device(), base64_encode(call_user_func_array('pack', array_merge(array('C*'), $bytes))));
+}
+
+test('decode_data: флаги Option1/Option2 берутся из байта, ChildLock определяется', function () {
+    $api = new TestAPI('RU', 'ru-RU');
+    $r = decode_bytes($api, array(15 => 128, 14 => 65)); # раньше: ord("128") = код символа "1"
+    same($r['ChildLock'], '@CP_ON_EN_W', 'Option2=128 -> ChildLock включён');
+    same($r['RemoteStart'], '@CP_OFF_EN_W', 'RemoteStart выключен');
+    same($r['TurboWash'], '@CP_ON_EN_W', 'Option1=65 -> TurboWash (бит 0)');
+    same($r['PreWash'], '@CP_ON_EN_W', 'Option1=65 -> PreWash (бит 6)');
+    same($r['Steam'], '@CP_OFF_EN_W', 'Steam выключен');
+    same($r['Option1'], '65', 'само поле хранит байт');
+    same($r['Option2'], '128', 'и Option2 тоже');
+    $r = decode_bytes($api, array(15 => 3));
+    same(array($r['InitialBit'], $r['RemoteStart'], $r['ChildLock']), array(1, '@CP_ON_EN_W', '@CP_OFF_EN_W'), 'Option2=3: InitialBit(без Enum) и RemoteStart');
+});
+
+test('decode_data: состояния, курсы и неизвестные значения без предупреждений', function () {
+    $api = new TestAPI('RU', 'ru-RU');
+    $r = decode_bytes($api, array(0 => 6, 5 => 7, 20 => 75, 27 => 1, 8 => 255)); # любое предупреждение PHP = падение теста
+    same($r['State'], '@WM_STATE_RUNNING_W', 'State');
+    same($r['Course'], '@WM_WW_FL_TITAN2_COURSE_MIX_W', 'Course - имя из списка');
+    same($r['SmartCourse'], '@WM_WW_FL_SMARTCOURSE_WOOL_W', 'SmartCourse - имя из списка');
+    same($r['Standby'], '@CP_ON_EN_W', 'Standby');
+    same($r['SpinSpeed'], '@WM_TITAN2_OPTION_SPIN_MAX_W', 'SpinSpeed=255');
+    $r = decode_bytes($api, array()); # курс 0 и умный курс 0 есть при каждом обычном опросе
+    same($r['SmartCourse'], '0', 'SmartCourse=0 (нет в списке)');
+    same($r['DryLevel'], '0', 'поле без описания Value отдаётся как есть');
+    $r = decode_bytes($api, array(5 => 200, 8 => 99));
+    same(array($r['Course'], $r['SpinSpeed']), array('200', '99'), 'неизвестные коды - как есть');
+});
+
+# ------------------------------------------------------------ коды ответов и повторы
+
+test('lgedm_post: 0009 и 0011 не повторяются, обычная ошибка - 10 раз', function () {
+    foreach (array('0009', '0011') as $code) {
+        $api = new TestAPI('RU', 'ru-RU');
+        $api->routes['rtiControl'] = array(array('returnCd' => $code));
+        $api->lgedm_post('https://x/rti/rtiControl', array(), null, 'lgedmRoot');
+        same(count($api->requests_to('rtiControl')), 1, "$code: одна попытка");
+        same($api->get_last_error_code(), $code, "$code: код запомнен");
+        check(strlen($api->get_last_error_message()) > 10, "$code: есть описание");
+    }
+    $api = new TestAPI('RU', 'ru-RU');
+    $api->routes['rtiControl'] = array(array('returnCd' => '9999'));
+    $api->lgedm_post('https://x/rti/rtiControl', array(), null, 'lgedmRoot');
+    same(count($api->requests_to('rtiControl')), 10, 'неизвестный код - 10 попыток');
+    same($api->get_last_error_message(), 'неизвестный код ответа LG API', 'описание неизвестного кода');
+});
+
+test('lgedm_post: успех сбрасывает ошибку, 0106 запоминается, ответ без кодов не даёт warning', function () {
+    $api = new TestAPI('RU', 'ru-RU');
+    $api->routes['rtiControl'] = array(array('returnCd' => '0009'));
+    $api->lgedm_post('https://x/rti/rtiControl', array(), null, 'lgedmRoot');
+    $api->routes['rtiControl'] = array(array('returnCd' => '0000'));
+    $api->lgedm_post('https://x/rti/rtiControl', array(), null, 'lgedmRoot');
+    same($api->get_last_error_code(), null, '0000 сбрасывает ошибку');
+    same($api->get_api_error(), null, 'и set_api_error(null)');
+    $api->routes['rtiControl'] = array(array('returnCd' => '0106'));
+    $api->requests = array();
+    $api->lgedm_post('https://x/rti/rtiControl', array(), null, 'lgedmRoot');
+    same(count($api->requests), 1, '0106 - успех, без повторов');
+    same($api->get_last_error_code(), '0106', '0106 запомнен для вызывающего');
+    $api->routes['rtiControl'] = array(array('_raw' => array()));
+    $api->requests = array();
+    $api->lgedm_post('https://x/rti/rtiControl', array(), null, 'lgedmRoot'); # раньше: Undefined property resultCode
+    check(true, '');
+});
+
+# ------------------------------------------------------------ кеш конфигурации и локализации
+
+test('get_device_configuration: скачивание, суточный кеш, устаревший файл при сбое', function () {
+    $file = ROOT_DIR . '/modules/LGsmartthinq/LGAPI_configuration_9991.json';
+    @unlink($file);
+    $content = file_get_contents(ROOT_DIR . '/docs/LGAPI_configuration_201.json');
+    $dev = test_device(array('deviceType' => '9991', 'modelJsonUrl' => 'https://x/model.json'));
+    try {
+        $api = new TestAPI('RU', 'ru-RU');
+        $api->real_config = true;
+        $api->http['https://x/model.json'] = $content;
+        check(is_object($api->get_device_configuration($dev)), 'скачался');
+        same(count($api->http_calls), 1, 'одно скачивание');
+        $api->get_device_configuration($dev);
+        same(count($api->http_calls), 1, 'повтор из памяти процесса');
+
+        $api2 = new TestAPI('RU', 'ru-RU');
+        $api2->real_config = true;
+        check(is_object($api2->get_device_configuration($dev)), 'из свежего файла');
+        same(count($api2->http_calls), 0, 'свежий файл - без сети');
+
+        touch($file, time() - 3 * 86400);
+        $api3 = new TestAPI('RU', 'ru-RU');
+        $api3->real_config = true;
+        $api3->http['https://x/model.json'] = '{ битый json';
+        $result = $api3->get_device_configuration($dev);
+        check(is_object($result) && isset($result->Course), 'битый ответ -> прежний файл');
+        same(json_decode(file_get_contents($file)) !== null, true, 'файл не затёрт мусором');
+        same(count($api3->http_calls), 1, 'устаревший файл -> была попытка скачать');
+
+        same($api3->get_device_configuration(test_device(array('deviceType' => '../x'))), null, 'небезопасный тип');
+        same(count(glob($file . '.tmp*')), 0, 'временных файлов нет');
+    } finally {
+        @unlink($file);
+    }
+});
+
+test('локализация: сохранение, кеш, сбои, частичный пакет, небезопасный тип', function () {
+    $file = ROOT_DIR . '/modules/LGsmartthinq/LGAPI_localization_9991.json';
+    @unlink($file);
+    $dev = test_device(array('deviceType' => '9991', 'langPackProductTypeUri' => 'https://x/product', 'langPackModelUri' => 'https://x/model'));
+    $product = json_encode(array('version' => 3, 'pack' => array('@A' => 'продукт A', '@B' => 'продукт B')));
+    $model = json_encode(array('pack' => array('@B' => 'модель B', '@C' => 'модель C')));
+    try {
+        $api = new TestAPI('RU', 'ru-RU');
+        $api->http = array('https://x/product' => $product, 'https://x/model' => $model);
+        same($api->save_device_localization($dev), true, 'скачан и сохранён');
+        $saved = json_decode(file_get_contents($file), true);
+        same($saved['pack'], array('@A' => 'продукт A', '@B' => 'модель B', '@C' => 'модель C'), 'пакеты слиты, модель приоритетнее');
+        same($saved['_language'], 'ru-RU', 'язык записан');
+        same(count(glob($file . '.tmp*')), 0, 'без временных файлов');
+
+        $api->http_calls = array();
+        same($api->save_device_localization($dev), true, 'свежий кеш');
+        same(count($api->http_calls), 0, 'без сети');
+
+        touch($file, time() - 3 * 86400);
+        $api2 = new TestAPI('RU', 'ru-RU');
+        same(json_decode(json_encode($api2->get_device_localization($dev)), true)['pack']['@A'], 'продукт A', 'сеть недоступна -> старый файл');
+
+        @unlink($file);
+        $api3 = new TestAPI('RU', 'ru-RU');
+        same($api3->save_device_localization($dev), false, 'нет кеша и сети');
+        $calls = count($api3->http_calls);
+        same($api3->save_device_localization($dev), false, 'повтор');
+        same(count($api3->http_calls), $calls, 'повтор при сбое не чаще раза в час');
+        same(file_exists($file), false, 'файл не создан');
+
+        $api4 = new TestAPI('RU', 'ru-RU');
+        $api4->http = array('https://x/model' => $model);
+        $api4->get_device_localization($dev);
+        same(file_exists($file), false, 'неполный пакет не кешируется');
+
+        same($api4->get_device_localization(test_device(array('deviceType' => '../../x'))), null, 'небезопасный тип');
+    } finally {
+        @unlink($file);
+    }
+});
+
+# ------------------------------------------------------------ пробуждение, скачивание умного курса, доп. данные
+
+test('wait_until_awake: ждёт выхода из Standby, не ждёт при недоступном устройстве', function () {
+    $api = new TestAPI('RU', 'ru-RU');
+    $api->routes['rtiMon'] = array(array('returnCd' => '0000', 'workId' => 'W'));
+    $api->routes['rtiResult'] = array(
+        array('returnCd' => '0000', 'workList' => array('returnData' => TestAPI::state_bytes(0, 1))),
+        array('returnCd' => '0000', 'workList' => array('returnData' => TestAPI::state_bytes(0, 1))),
+        array('returnCd' => '0000', 'workList' => array('returnData' => TestAPI::state_bytes(1, 0))),
+    );
+    same($api->wait_until_awake(test_device()), true, 'проснулась');
+    same(array_values(array_filter($api->pauses, function ($p) { return $p == 3; })), array(3, 3), 'две паузы по 3 с');
+
+    $api = new TestAPI('RU', 'ru-RU');
+    monitor_ok($api, 0, 1);
+    same($api->wait_until_awake(test_device()), false, 'не проснулась за таймаут');
+    same(count(array_filter($api->pauses, function ($p) { return $p == 3; })), 8, '8 попыток по 3 с');
+
+    $api = new TestAPI('RU', 'ru-RU');
+    $api->routes['rtiMon'] = array(array('returnCd' => '0106'));
+    same($api->wait_until_awake(test_device()), false, 'нет в сети - не ждём');
+    same(count($api->pauses), 0, 'без пауз');
+    same($api->get_state_error_code(), '0106', 'причина доступна');
+});
+
+test('download_smart_course: courseUpdate -> workList -> успех/ошибка', function () {
+    $api = new TestAPI('RU', 'ru-RU');
+    $api->routes['courseUpdate'] = array(array('returnCd' => '0000', 'workId' => 'W1'));
+    $api->routes['workList'] = array(array('returnCd' => '0000', 'item' => array('status' => 'P')), array('returnCd' => '0000', 'item' => array('status' => 'P')), array('returnCd' => '0000', 'item' => array('status' => 'C')));
+    same($api->download_smart_course(test_device(), 75), true, 'скачан');
+    $update = $api->requests_to('courseUpdate')[0][1];
+    same($update['selectedCd'], 75, 'selectedCd = id умного курса');
+    $xml = base64_decode($update['courseData']);
+    check(strpos($xml, '<?xml version="1.0"?>') === 0, 'XML-заголовок');
+    preg_match('#<ID>(.*?)</ID>#', $xml, $id);
+    preg_match('#<NAME><EN>(.*?)</EN></NAME>#', $xml, $name);
+    preg_match('#<DATA>(.*?)</DATA>#', $xml, $data);
+    same($id[1], '75', 'ID в XML');
+    same($name[1], 'Wool', 'имя из _comment конфига');
+    same(bytes($data[1]), array(27, 3, 5, 4, 1, 0, 0, 0, 0, 0, 3, 0, 75, 0), 'DATA по шаблону');
+    same(count($api->requests_to('workList')), 3, 'опрос статуса до C');
+    same($api->requests_to('workList')[0][1]['workId'], 'W1', 'workId передан');
+
+    foreach (array('E', 'A', 'O') as $status) {
+        $api = new TestAPI('RU', 'ru-RU');
+        $api->routes['courseUpdate'] = array(array('returnCd' => '0000', 'workId' => 'W1'));
+        $api->routes['workList'] = array(array('returnCd' => '0000', 'item' => array('status' => $status)));
+        same($api->download_smart_course(test_device(), 75), false, "статус $status - ошибка");
+    }
+    $api = new TestAPI('RU', 'ru-RU');
+    $api->routes['courseUpdate'] = array(array('returnCd' => '9999'));
+    same($api->download_smart_course(test_device(), 75), false, 'courseUpdate вернул ошибку');
+    same(count($api->requests_to('workList')), 0, 'статус не опрашивается');
+    $api = new TestAPI('RU', 'ru-RU');
+    $api->routes['courseUpdate'] = array(array('returnCd' => '0000'));
+    same($api->download_smart_course(test_device(), 75), true, 'без workId - пауза и дальше');
+    same(in_array(5, $api->pauses, true), true, 'пауза 5 с');
+    same($api->download_smart_course(test_device(), 7), false, 'обычный курс - не умный');
+    same($api->is_smart_course(test_device(), 75), true, 'is_smart_course 75');
+    same($api->is_smart_course(test_device(), 7), false, 'is_smart_course 7');
+});
+
+test('ThinQ2: network-status и energy-history, одна попытка', function () {
+    $api = new TestAPI('RU', 'ru-RU');
+    $api->routes['network-status'] = array(array('_raw' => array('resultCode' => '0000', 'result' => array('networkStatus' => 'ON'))));
+    $result = $api->get_network_status(test_device());
+    same($result->networkStatus ?? null, 'ON', 'ответ возвращается как есть');
+    $api->routes['energy-history'] = array(array('_raw' => array('resultCode' => '9999')));
+    $api->get_energy_history(test_device(), 5);
+    same(count($api->requests_to('energy-history')), 1, 'ошибка - без повторов');
+});
+
+# ------------------------------------------------------------ вкладка "Описание работы" и локализация подписей
+
+test('course_xml: экранирование и формат SimpleXML (без зависимости от php-xml)', function () {
+    $api = new TestAPI('RU', 'ru-RU');
+    same($api->course_xml(3, 'QUJD', 'My <prog> & "co"', 'd'),
+        "<?xml version=\"1.0\"?>\n<COURSE><DATA>QUJD</DATA><ID>3</ID><NAME><EN>My &lt;prog&gt; &amp; &quot;co&quot;</EN></NAME><DESCRIPTION><EN>d</EN></DESCRIPTION></COURSE>\n", 'XML');
+    if (class_exists('SimpleXMLElement')) {
+        $x = new SimpleXMLElement('<COURSE/>');
+        $x->addChild('DATA', 'QUJD');
+        $x->addChild('ID', 3);
+        $x->addChild('NAME', '')->addChild('EN', 'n');
+        $x->addChild('DESCRIPTION', '')->addChild('EN', 'd');
+        same($api->course_xml(3, 'QUJD', 'n', 'd'), $x->asXML(), 'побайтно как SimpleXMLElement::asXML()');
+    }
+});
+
+test('LGHelp: подписи - словарь LG, двойники букв, приоритет пакета', function () {
+    same(LGHelp::fix_homoglyphs('Tиxая / Блoкиpoвкa oт дeтeй / Wash+Dry / 20℃'), 'Тихая / Блокировка от детей / Wash+Dry / 20℃', 'нормализация двойников');
+    $html = LGHelp::render(7, '201');
+    foreach (array('>7 — Смешанные ткани<', '>6 — Удаление пятен<', '>9 — Тихая<', '>2 — 400 об/мин<', '>75 — Шерсть<',
+        'ChildLock</code> — Блокировка от детей', '0 = Выключена', '<code>Wash</code> — Тип стирки') as $needle) {
+        check(strpos($html, $needle) !== false, "в справке нет: $needle");
+    }
+    check(strpos($html, '[#') === false && strpos($html, '<#') === false, 'в HTML нет тегов шаблонизатора');
+    foreach (array('select', 'table', 'div', 'pre', 'p') as $tag) {
+        same(preg_match_all("/<{$tag}[ >]/", $html), preg_match_all("#</{$tag}>#", $html), "теги <{$tag}> сбалансированы");
+    }
+    check(strpos(LGHelp::render(7, '../etc'), 'ещё неизвестен') !== false, 'небезопасный тип отсечён');
+    check(strpos(LGHelp::render(7, '12345'), 'нет корректного файла') !== false, 'нет файла для типа');
+});
+
+test('LGHelp: умные курсы по категориям, список для карточки, умный режим, примеры', function () {
+    $html = LGHelp::render(7, '201');
+    foreach (array('<optgroup label="Дом и семья">', '<optgroup label="Спорт и досуг">', '<optgroup label="Уход за тканями">',
+        'курс по умолчанию: <b>1</b>', 'Отдельных действий &laquo;пауза&raquo;', 'машинка переходит в состояние <code>PAUSE</code>', 'start_smart_mode&quot;, array(7, &#039;MODE020&#039;)', 'start_wash&quot;, array(7, 1)') as $needle) {
+        check(strpos($html, $needle) !== false, "в справке нет: $needle");
+    }
+    $options = LGHelp::course_options('201');
+    check(strpos($options, '<option value="1" selected>1 — Хлопок</option>') !== false, 'курс по умолчанию выбран');
+    check(strpos($options, '<optgroup label="Уход за тканями"><option value="74"') !== false, 'умные курсы сгруппированы');
+    same(LGHelp::course_options('12345'), '', 'нет конфига - пустой список');
+    same(LGHelp::has_smart_mode('201'), true, 'у 201 есть SmartMode');
+    same(LGHelp::has_smart_mode('12345'), false, 'у неизвестного типа нет');
+});
+
+test('LGHelp: сохранённый пакет LG перебивает словарь только русским текстом', function () {
+    $file = ROOT_DIR . '/modules/LGsmartthinq/LGAPI_localization_201.json';
+    check(!file_exists($file), 'в репозитории не должно быть локального кеша 201 (мешает тесту)');
+    file_put_contents($file, json_encode(array('_language' => 'ru-RU', 'pack' => array(
+        '@WM_WW_FL_TITAN2_COURSE_MIX_W' => 'Mикс',
+        '@WM_WW_FL_SMARTCOURSE_WOOL_W' => 'Wool (English)',
+        '@WM_WW_FL_SMARTCOURSE_WOOL_SCRIPT_S' => 'Бережная стирка шерсти',
+    )), JSON_UNESCAPED_UNICODE));
+    try {
+        $html = LGHelp::render(7, '201');
+        check(strpos($html, '>7 — Микс<') !== false, 'русский текст пакета (после нормализации) приоритетнее словаря');
+        check(strpos($html, '>75 — Шерсть<') !== false, 'английский текст пакета не перебивает словарь');
+        check(strpos($html, 'Бережная стирка шерсти') !== false, 'описание курса из пакета попало в подсказку');
+        check(strpos($html, 'язык ru-RU') !== false, 'в справке указан язык пакета');
+    } finally {
+        unlink($file);
+    }
+});
+
+# ------------------------------------------------------------ запуск стирки в модуле
+
+test('start_wash: ChildLock блокирует всё', function () {
+    $module = test_module();
+    $id = test_seed_device(array('ChildLock' => '@CP_ON_EN_W'));
+    $module->start_wash($id, 7);
+    same(count($module->api->requests), 0, 'ни одного запроса к LG');
+    check(strpos(implode("\n", $GLOBALS['TEST_LOG']), 'защита от детей') !== false, 'причина в логе');
+});
+
+test('start_wash: WakeUp -> ожидание -> Start, данные курса', function () {
+    $module = test_module();
+    $id = test_seed_device();
+    $api = $module->api;
+    $api->routes['rtiMon'] = array(array('returnCd' => '0000', 'workId' => 'W'));
+    # первый ответ съедает сам start_command(WakeUp) (он читает монитор), дальше начинается ожидание
+    $standby = array('returnCd' => '0000', 'workList' => array('returnData' => TestAPI::state_bytes(0, 1)));
+    $api->routes['rtiResult'] = array($standby, $standby,
+        array('returnCd' => '0000', 'workList' => array('returnData' => TestAPI::state_bytes(1, 0))));
+    $module->start_wash($id, 7);
+    $calls = control_calls($api);
+    same($calls[0], array('WakeUp', null), 'сначала WakeUp');
+    same($calls[count($calls) - 1], array('Start', array(7, 3, 7, 4, 1, 0, 0, 0, 0, 0, 3, 0, 0, 0)), 'потом Start с данными курса');
+    check(in_array(3, $api->pauses, true), 'машинка была в Standby - была пауза ожидания');
+    same(count($api->requests_to('courseUpdate')), 0, 'обычный курс без params не скачивается');
+});
+
+test('start_wash: умный курс скачивается перед Start, при ошибке Start не уходит', function () {
+    $module = test_module();
+    $id = test_seed_device();
+    $api = $module->api;
+    monitor_ok($api);
+    $api->routes['courseUpdate'] = array(array('returnCd' => '0000', 'workId' => 'W1'));
+    $api->routes['workList'] = array(array('returnCd' => '0000', 'item' => array('status' => 'C')));
+    $module->start_wash($id, 75);
+    $order = array_values(array_filter(segments($api), function ($s) {
+        return in_array($s, array('rtiControl', 'courseUpdate', 'workList'), true);
+    }));
+    same($order, array('rtiControl', 'courseUpdate', 'workList', 'rtiControl'), 'WakeUp, скачивание, ожидание, Start');
+    $calls = control_calls($api);
+    same($calls[count($calls) - 1], array('Start', array(27, 3, 5, 4, 1, 0, 0, 0, 0, 0, 3, 0, 75, 0)), 'Start с Course=27, SmartCourse=75');
+
+    $module = test_module();
+    $id = test_seed_device();
+    $api = $module->api;
+    monitor_ok($api);
+    $api->routes['courseUpdate'] = array(array('returnCd' => '9999'));
+    $module->start_wash($id, 75);
+    same(array_column(control_calls($api), 0), array('WakeUp'), 'Start не отправлен');
+    check(strpos(implode("\n", $GLOBALS['TEST_LOG']), 'не скачался') !== false, 'причина в логе');
+});
+
+test('start_wash: params у встроенного курса по-прежнему идут через courseUpdate (поведение зафиксировано)', function () {
+    $module = test_module();
+    $id = test_seed_device();
+    monitor_ok($module->api);
+    $module->start_wash($id, 7, array('SpinSpeed' => 9));
+    same($module->api->requests_to('courseUpdate')[0][1]['selectedCd'], 7, 'selectedCd=7');
+});
+
+test('start_smart_mode и команда StartSmartMode / Start через связанное свойство', function () {
+    $module = test_module();
+    $id = test_seed_device();
+    monitor_ok($module->api);
+    $module->start_smart_mode($id);
+    $calls = control_calls($module->api);
+    same(array_column($calls, 0), array('WakeUp', 'Start'), 'WakeUp и Start');
+    same($calls[1][1], array(1, 3, 255, 4, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0), 'данные MODE020Start');
+
+    foreach (array('StartSmartMode' => array(1, 3, 255, 4, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0), 'Start' => array(7, 3, 7, 4, 1, 0, 0, 0, 0, 0, 3, 0, 0, 0)) as $command => $expected) {
+        $module = test_module();
+        $id = test_seed_device();
+        SQLInsert('lgsmarthinq_values', array('TITLE' => 'command', 'DEVICE_ID' => $id, 'LINKED_OBJECT' => 'washer', 'LINKED_PROPERTY' => 'command', 'LINKED_METHOD' => ''));
+        sg('washer.Programm', 7);
+        monitor_ok($module->api);
+        $module->propertySetHandle('washer', 'command', $command);
+        $calls = control_calls($module->api);
+        same($calls[count($calls) - 1], array('Start', $expected), "команда $command");
+    }
+});
+
+# мониторинг машинки на паузе: State=2, Course=7, Wash=3, Spin=7, Temp=4, Rinse=1, Option1=64, Option2=3
+function paused_monitor($api, $overrides = array())
+{
+    $map = $overrides + array(0 => 2, 5 => 7, 7 => 3, 8 => 7, 9 => 4, 10 => 1, 14 => 64, 15 => 3); # слева приоритет
+    $api->routes['rtiMon'] = array(array('returnCd' => '0000', 'workId' => 'W'));
+    $api->routes['rtiResult'] = array(array('returnCd' => '0000', 'workList' => array('returnData' => TestAPI::bytes_from($map))));
+}
+
+test('pause_wash / resume_wash: пауза = Stop, продолжение = Start из мониторинга с InitialBit=0', function () {
+    $module = test_module();
+    $id = test_seed_device();
+    monitor_ok($module->api);
+    $module->pause_wash($id);
+    same(control_calls($module->api), array(array('Stop', null)), 'pause_wash шлёт OperationStop');
+
+    $module = test_module();
+    $id = test_seed_device(array('ChildLock' => '@CP_ON_EN_W'));
+    $module->pause_wash($id);
+    same(count($module->api->requests), 0, 'защита от детей: как в приложении, ничего не шлём');
+
+    $module = test_module();
+    $id = test_seed_device();
+    paused_monitor($module->api);
+    $module->resume_wash($id);
+    same(control_calls($module->api), array(array('Start', array(7, 3, 7, 4, 1, 0, 0, 0, 0, 64, 2, 0, 0, 0))),
+        'Start с параметрами текущей программы; Option2 3 -> 2 (InitialBit сброшен, RemoteStart сохранён); WakeUp не нужен');
+
+    $module = test_module();
+    $id = test_seed_device();
+    paused_monitor($module->api, array(5 => 0, 20 => 75, 15 => 131, 12 => 4, 13 => 30));
+    $module->resume_wash($id);
+    same(control_calls($module->api)[0][1], array(0, 3, 7, 4, 1, 0, 4, 30, 0, 64, 130, 0, 75, 0), 'умный курс и отложенное время копируются как есть, Option2 131 -> 130');
+});
+
+test('resume_wash: не на паузе, нет данных, ChildLock - ничего не отправляется', function () {
+    foreach (array(6 => 'идёт стирка', 1 => 'начальное состояние', 0 => 'выключена') as $state => $why) {
+        $module = test_module();
+        $id = test_seed_device();
+        paused_monitor($module->api, array(0 => $state));
+        $module->resume_wash($id);
+        same(count($module->api->requests_to('rtiControl')), 0, "State=$state ($why): Start не отправляется");
+        check(strpos(implode("\n", $GLOBALS['TEST_LOG']), 'не на паузе') !== false, 'причина в логе');
+    }
+    $module = test_module();
+    $id = test_seed_device();
+    $module->api->routes['rtiMon'] = array(array('returnCd' => '0106'));
+    $module->resume_wash($id);
+    same(count($module->api->requests_to('rtiControl')), 0, 'устройство не в сети');
+    $module = test_module();
+    $id = test_seed_device(array('ChildLock' => '@CP_ON_EN_W'));
+    paused_monitor($module->api);
+    $module->resume_wash($id);
+    same(count($module->api->requests), 0, 'ChildLock: запросов нет вообще');
+});
+
+test('команды Pause и Resume через связанное свойство', function () {
+    foreach (array('Pause' => 'Stop', 'Resume' => 'Start') as $command => $expected) {
+        $module = test_module();
+        $id = test_seed_device();
+        SQLInsert('lgsmarthinq_values', array('TITLE' => 'command', 'DEVICE_ID' => $id, 'LINKED_OBJECT' => 'washer', 'LINKED_PROPERTY' => 'command', 'LINKED_METHOD' => ''));
+        paused_monitor($module->api);
+        $module->propertySetHandle('washer', 'command', $command);
+        same(control_calls($module->api)[0][0], $expected, "$command -> $expected");
+    }
+});
+
+test('probe_device: сырые ответы сохраняются в файлы', function () {
+    $module = test_module();
+    $id = test_seed_device();
+    $module->api->routes['network-status'] = array(array('_raw' => array('resultCode' => '0000', 'result' => array('networkStatus' => 'ON'))));
+    $module->api->routes['energy-history'] = array(array('_raw' => array('resultCode' => '0000', 'result' => array('items' => array(1, 2)))));
+    $files = glob(ROOT_DIR . '/modules/LGsmartthinq/LGAPI_probe_201_*.json');
+    check(!$files, 'в репозитории не должно быть probe-файлов (мешают тесту)');
+    try {
+        $result = $module->probe_device($id);
+        same(array_keys($result), array('network', 'energy'), 'обе части');
+        same(json_decode(file_get_contents(ROOT_DIR . '/modules/LGsmartthinq/LGAPI_probe_201_network.json'))->networkStatus, 'ON', 'network записан');
+        same(json_decode(file_get_contents(ROOT_DIR . '/modules/LGsmartthinq/LGAPI_probe_201_energy.json'))->items, array(1, 2), 'energy записан');
+    } finally {
+        array_map('unlink', glob(ROOT_DIR . '/modules/LGsmartthinq/LGAPI_probe_201_*.json'));
+    }
+});
+
+# ------------------------------------------------------------ цикл опроса
+
+class CycleAPI extends TestAPI
+{
+    public $listed = array();
+    public $localized = 0;
+
+    function set_devices()
+    {
+        return $this->listed ? $this->listed : Null;
+    }
+
+    function get_devices()
+    {
+        return $this->listed;
+    }
+
+    function save_device_localization($device)
+    {
+        $this->localized++;
+        return true;
+    }
+}
+
+function api_device($id, $alias = 'Стиралка')
+{
+    $device = test_device(array('deviceId' => $id, 'alias' => $alias, 'deviceState' => 'E'));
+    $device->snapshot = (object)array('washerDryer' => (object)array('state' => 'POWEROFF'));
+    return $device;
+}
+
+function db_value($device_id, $title)
+{
+    $row = SQLSelectOne("SELECT * FROM lgsmarthinq_values WHERE DEVICE_ID='$device_id' AND TITLE='$title'");
+    return $row ? (string)$row['VALUE'] : null; # в настоящей БД значения - строки
+}
+
+function db_count($title)
+{
+    return count(SQLSelect("SELECT * FROM lgsmarthinq_values WHERE TITLE='$title'"));
+}
+
+test('processCycle: свойства пишутся без дублей и без перетекания между устройствами', function () {
+    $api = new CycleAPI('RU', 'ru-RU');
+    monitor_ok($api, 6, 0);
+    $api->listed = array(api_device('A', 'Первая'), api_device('B', 'Вторая'));
+    $module = test_module($api);
+    $module->processCycle();
+    $module->processCycle();
+    $a = SQLSelectOne("SELECT * FROM lgsmarthinq_devices WHERE DEVICE_ID='A'")['ID'];
+    $b = SQLSelectOne("SELECT * FROM lgsmarthinq_devices WHERE DEVICE_ID='B'")['ID'];
+    same(db_value($a, 'alias'), 'Первая', 'alias первого');
+    same(db_value($b, 'alias'), 'Вторая', 'alias второго (раньше $prop первого перетекал во второе)');
+    same(db_count('alias'), 2, 'по одной строке на устройство после двух циклов');
+    same(db_value($a, 'State'), '@WM_STATE_RUNNING_W', 'состояние расшифровано');
+    same(db_value($a, 'ApiError'), '', 'ошибок нет');
+    same($api->localized, 4, 'локализация проверяется для каждого устройства каждый цикл');
+});
+
+test('processCycle: 0009/0106 -> ApiError без опроса состояния', function () {
+    foreach (array('0009' => 'Device does not exist', '0106' => 'не в сети') as $code => $text) {
+        $api = new CycleAPI('RU', 'ru-RU');
+        $api->routes['rtiMon'] = array(array('returnCd' => $code));
+        $api->listed = array(api_device('A'));
+        $module = test_module($api);
+        $module->processCycle();
+        $id = SQLSelectOne("SELECT * FROM lgsmarthinq_devices WHERE DEVICE_ID='A'")['ID'];
+        $error = db_value($id, 'ApiError');
+        check(strpos($error, "[$code]") === 0 && strpos($error, $text) !== false, "ApiError для $code: $error");
+        same(count($api->requests_to('rtiResult')), 0, "$code: состояние не опрашивается");
+    }
+});
+
+test('processCycle: пропавшее из аккаунта устройство помечается после 3 опросов и снимается', function () {
+    $api = new CycleAPI('RU', 'ru-RU');
+    monitor_ok($api, 6, 0);
+    $api->listed = array(api_device('A'));
+    $module = test_module($api);
+    $old = test_seed_device(array(), array('DEVICE_ID' => 'OLD', 'TITLE' => 'Старая'));
+    $module->processCycle();
+    $module->processCycle();
+    same(db_value($old, 'MissingCount'), '2', 'после 2 опросов - счётчик 2');
+    same(db_value($old, 'ApiError'), null, 'пока не помечено');
+    $module->processCycle();
+    check(strpos((string)db_value($old, 'ApiError'), 'отсутствует в аккаунте LG') !== false, 'после 3 - ApiError');
+
+    $api->listed = array(api_device('A'), api_device('OLD'));
+    $module->processCycle();
+    same(db_value($old, 'MissingCount'), '0', 'вернулось - счётчик сброшен');
+    same(db_value($old, 'ApiError'), '', 'и ошибка снята');
+
+    $api->listed = array();
+    $before = db_value($old, 'MissingCount');
+    $module->processCycle();
+    same(db_value($old, 'MissingCount'), $before, 'пустой список (сбой API) ничего не помечает');
+});
+
+# ------------------------------------------------------------ прогон
+
+$filter = $argv[1] ?? '';
+$failed = 0;
+$run = 0;
+foreach ($TESTS as $name => $fn) {
+    if ($filter !== '' && stripos($name, $filter) === false) {
+        continue;
+    }
+    $run++;
+    try {
+        $fn();
+        echo "PASS  $name\n";
+    } catch (Throwable $e) {
+        $failed++;
+        echo "FAIL  $name\n    " . str_replace("\n", "\n    ", $e->getMessage()) . "\n    (" . basename($e->getFile()) . ':' . $e->getLine() . ")\n";
+    }
+}
+echo "\n$run тест(ов), провалено: $failed\n";
+exit($failed ? 1 : 0);

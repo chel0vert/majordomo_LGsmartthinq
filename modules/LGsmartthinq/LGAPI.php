@@ -27,6 +27,8 @@ class LGAPI
     private $APP_VER = '3.0.2100';
     private $auth_base = Null;
     private $api_root = Null;
+    private $api_devices_root = Null;
+    private $localization_tried = array();
     private $oauth_root; # теоретически может отличаться в зависимости от региона
     private $country = 'RU';
     private $language = 'ru-RU';
@@ -40,10 +42,19 @@ class LGAPI
     private $last_error_code = Null;
     private $last_error_message = Null;
     # коды returnCd/resultCode, для которых повтор запроса бессмысленнен - ошибка не временная
-    private $NON_RETRYABLE_RETURN_CODES = array('0009');
+    private $NON_RETRYABLE_RETURN_CODES = array('0009', '0011');
     private $RETURN_CODE_MESSAGES = array(
         '0009' => 'Device does not exist (deviceId не зарегистрирован в этом LG-аккаунте - устройство могли удалить/перепривязать)',
+        '0011' => 'Устройством сейчас управляет другой пользователь (повторить позже)',
+        '0102' => 'Токен доступа устарел',
+        '0106' => 'Устройство не в сети (выключено из розетки или нет Wi-Fi)',
+        '9000' => 'Нет питания или связи с устройством',
+        '9003' => 'Не удалось создать сессию',
     );
+    private $config_memo = array();
+    private $state_error_code = Null;
+    const STANDBY_ON = '@CP_ON_EN_W';
+    const STATE_PAUSE = '@WM_STATE_PAUSE_W';
 
     function __construct($country, $language, $redirected_url=Null)
     {
@@ -88,16 +99,7 @@ class LGAPI
             debmes($headers, 'lgsmarthinq');
             debmes($json_request, 'lgsmarthinq');
             #echo "\n";
-            $ch = curl_init($url);
-            curl_setopt($ch, CURLOPT_PROTOCOLS, CURLPROTO_HTTPS);
-            curl_setopt($ch, CURLOPT_CUSTOMREQUEST, 'POST');
-            curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
-            curl_setopt($ch, CURLOPT_POSTFIELDS, $json_request);
-            curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-            curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
-            curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, false);
-            $response = curl_exec($ch);
-            curl_close($ch);
+            $response = $this->http_request('POST', $url, $headers, $json_request);
             #print_r($headers);
             #echo "\n";
             #print_r($url);
@@ -135,8 +137,8 @@ class LGAPI
                 $success = true;
                 debmes('Is not connected','lgsmarthinq');
                 $this->set_api_error(Null); # unset error
-                $this->last_error_code = Null;
-                $this->last_error_message = Null;
+                $this->last_error_code = $code;
+                $this->last_error_message = $this->return_code_message($code);
             } else {
                 $this->set_api_error($response);
                 $this->last_error_code = $code;
@@ -153,10 +155,10 @@ class LGAPI
             }
             $try = $try + 1;
         } while (!$success && $try <= 10);
-        return $result->$data_root;
+        return $result->$data_root ?? Null;
     }
 
-    function lgedm_get($url = '', $data = array(), $add_headers = Null)
+    function lgedm_get($url = '', $data = array(), $add_headers = Null, $max_tries = 10)
     {
 
         $success = false;
@@ -172,16 +174,7 @@ class LGAPI
             #debmes($headers, 'lgsmarthinq');
             #debmes($url, 'lgsmarthinq');
             #debmes($json_request, 'lgsmarthinq');
-            $ch = curl_init($url);
-            curl_setopt($ch, CURLOPT_PROTOCOLS, CURLPROTO_HTTPS);
-            curl_setopt($ch, CURLOPT_CUSTOMREQUEST, 'GET');
-            curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
-            curl_setopt($ch, CURLOPT_POSTFIELDS, $json_request);
-            curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-            curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
-            curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, false);
-            $response = curl_exec($ch);
-            curl_close($ch);
+            $response = $this->http_request('GET', $url, $headers, $json_request);
             #print_r($headers);
             #echo "\n";
             #print_r($url);
@@ -224,8 +217,8 @@ class LGAPI
                 #echo "\n";
             }
             $try = $try + 1;
-        } while (!$success && $try <= 10);
-        return $result->$data_root;
+        } while (!$success && $try <= $max_tries);
+        return $result->$data_root ?? Null;
     }
 
     function headers($headers)
@@ -294,10 +287,10 @@ class LGAPI
     function set_gateway()
     {
         $response = $this->gateway_info();
-        $this->auth_base = $response->empUri;
-        $this->api_devices_root = $response->thinq1Uri;
-        $this->api_root = $response->thinq2Uri;
-        $this->oauth_root = $response->uris->empOauthBaseUri;
+        $this->auth_base = $response->empUri ?? Null;
+        $this->api_devices_root = $response->thinq1Uri ?? Null;
+        $this->api_root = $response->thinq2Uri ?? Null;
+        $this->oauth_root = $response->uris->empOauthBaseUri ?? Null;
     }
 
     function check_gateway()
@@ -539,7 +532,7 @@ class LGAPI
 
     function get_items($response)
     {
-        return $response->devices;
+        return $response->devices ?? array();
     }
 
     function get_devices()
@@ -575,7 +568,7 @@ class LGAPI
                 $data = array();
                 $result = $this->lgedm_get($url, $data);
 				//print_r( $result);
-                if ($result && count($result->devices) > 0) {
+                if ($result && count($result->devices ?? array()) > 0) {
                     $home_devices = $this->get_items($result);
                     $devices = array_merge($devices, $home_devices);
                 }
@@ -594,7 +587,7 @@ class LGAPI
         $url = $this->api_root . "/service/homes";
         $data = array();
         $result = $this->lgedm_get($url, $data);
-        $homes = $result->item;
+        $homes = $result->item ?? Null;
         if (!is_array($homes)) {
             $homes = Null;
             debmes("No homes found", 'lgsmarthinq');
@@ -810,7 +803,7 @@ class LGAPI
         return $result;
     }
 
-    function send_command($device, $category = Null, $command = 'Get', $value = Null, $params = Null)
+    function send_command($device, $category = Null, $command = 'Get', $value = Null, $params = Null, $raw_data = Null)
     {
         # params can be:
         # $category     $command        $value              $data
@@ -831,7 +824,9 @@ class LGAPI
             "format" => "B64",
         );
 
-        if ($device->Programm) {
+        if ($raw_data !== Null) {
+            $data['data'] = $raw_data; # готовые данные (base64), например из SmartMode
+        } else if (!empty($device->Programm)) {
             $send_data = $this->make_start_programm($device, $device->Programm, $params);
             #debmes("Data: ".$send_data,'lgsmarthinq');
             $data['data'] = $send_data;
@@ -844,24 +839,231 @@ class LGAPI
         $result = Null;
         if ($code == '0000') {
             $result = $response;
-            if ($result->format == 'B64') {
+            if (($result->format ?? Null) == 'B64') {
                 $result->decoded_data = $this->decode_data($device, $result->returnData);
             }
         }
         return $result;
     }
 
-    function start_command($device, $category, $command, $value, $params)
+    function start_command($device, $category, $command, $value, $params, $raw_data = Null)
     {
+        $result = Null;
         $workId = $this->monitor_start($device->deviceId);
         if ($workId) {
             $this->monitor_result($device->deviceId);
-            $result = $this->send_command($device, $category, $command, $value, $params);
+            $result = $this->send_command($device, $category, $command, $value, $params, $raw_data);
             $this->monitor_stop($device->deviceId);
         } else {
             debmes('Can not start monitor', 'lgsmarthinq');
         }
         return $result;
+    }
+
+    /**
+     * Запуск "умного режима" из SmartMode конфига модели: SmartMode->$mode->control[0]->command
+     * указывает на действие в ControlWifi->action (там же cmd/cmdOpt/value и готовые data).
+     * Без $mode берётся первый режим из конфига.
+     */
+    function start_smart_mode($device, $mode = Null)
+    {
+        $config = $this->get_device_configuration($device);
+        $modes = (array)($config->SmartMode ?? array());
+        if ($mode === Null) {
+            $mode = key($modes);
+        }
+        $command = isset($modes[$mode]->control[0]->command) ? $modes[$mode]->control[0]->command : Null;
+        $action = $command ? ($config->ControlWifi->action->$command ?? Null) : Null;
+        if (!$action || !isset($action->cmd, $action->cmdOpt, $action->value)) {
+            debmes("start_smart_mode: нет режима '$mode' или его действия в конфиге модели", 'lgsmarthinq');
+            return Null;
+        }
+        $raw_data = isset($action->data) ? $this->pack_bytes($action->data) : '';
+        return $this->start_command($device, $action->cmd, $action->cmdOpt, $action->value, Null, $raw_data);
+    }
+
+    function pause($seconds)
+    {
+        sleep($seconds);
+    }
+
+    /**
+     * Текущее состояние устройства: monitor_start -> monitor_result -> decode_data -> monitor_stop.
+     * Возвращает массив свойств или Null. Причина неудачи на старте мониторинга (0009/0106/0011...)
+     * доступна через get_state_error_code().
+     */
+    function read_device_state($device, $tries = 5)
+    {
+        $encoded = $this->read_device_bytes($device, $tries);
+        return $encoded === Null ? Null : $this->decode_data($device, $encoded);
+    }
+
+    # То же, но сырые данные мониторинга (base64) без расшифровки
+    function read_device_bytes($device, $tries = 5)
+    {
+        $this->state_error_code = Null;
+        $work_id = $this->monitor_start($device->deviceId);
+        if (!$work_id) {
+            $this->state_error_code = $this->last_error_code;
+            return Null;
+        }
+        $encoded = Null;
+        for ($i = 0; $i < $tries; $i++) {
+            $data = $this->monitor_result($device->deviceId);
+            $encoded = $data->returnData ?? Null;
+            if ($encoded) {
+                break;
+            }
+            $encoded = Null;
+            $this->pause(1);
+        }
+        $this->monitor_stop($device->deviceId);
+        return $encoded;
+    }
+
+    /**
+     * Продолжить программу после паузы. В приложении LG это Start в состоянии PAUSE с параметрами текущего курса
+     * и InitialBit=0 (InitialBit=1 - начало нового цикла). Параметры берутся из того, что машинка сама сообщает
+     * в мониторинге (байты по Monitoring.protocol -> слоты шаблона OperationStart.data). Только из состояния PAUSE.
+     */
+    function resume_program($device)
+    {
+        $encoded = $this->read_device_bytes($device);
+        if ($encoded === Null) {
+            debmes("resume_program: нет данных мониторинга устройства deviceId='$device->deviceId'", 'lgsmarthinq');
+            return Null;
+        }
+        $state = $this->decode_data($device, $encoded);
+        if (($state['State'] ?? Null) !== self::STATE_PAUSE) {
+            debmes("resume_program: устройство не на паузе (State=" . ($state['State'] ?? '?') . "), продолжение не отправляется", 'lgsmarthinq');
+            return Null;
+        }
+        $config = $this->get_device_configuration($device);
+        $template = $config->ControlWifi->action->OperationStart->data ?? '';
+        $offsets = array();
+        foreach (($config->Monitoring->protocol ?? array()) as $field) {
+            $offsets[$field->value] = (int)$field->startByte;
+        }
+        $bytes = base64_decode($encoded);
+        $values = array();
+        preg_match_all('/\{\{(\w+)\}\}/', $template, $matches);
+        foreach (array_unique($matches[1]) as $slot) {
+            $values[$slot] = isset($offsets[$slot]) && isset($bytes[$offsets[$slot]]) ? ord($bytes[$offsets[$slot]]) : 0;
+            if (($config->Value->$slot->type ?? Null) == 'Bit') {
+                foreach ($config->Value->$slot->option as $bit) {
+                    if ($bit->value == 'InitialBit') {
+                        $values[$slot] &= ~(1 << $bit->startbit);
+                    }
+                }
+            }
+        }
+        return $this->start_command($device, 'Control', 'Operation', 'Start', Null, $this->pack_course($device, $values));
+    }
+
+    function get_state_error_code()
+    {
+        return $this->state_error_code;
+    }
+
+    /**
+     * После WakeUp машинке нужно время: ждём, пока Standby выключится (как приложение, которое в режиме
+     * ожидания только будит устройство и просит повторить). false - не проснулась за $timeout секунд
+     * или устройство недоступно.
+     */
+    function wait_until_awake($device, $timeout = 20, $interval = 3)
+    {
+        $attempts = (int)ceil($timeout / $interval) + 1;
+        for ($i = 0; $i < $attempts; $i++) {
+            $state = $this->read_device_state($device, 3);
+            if (is_array($state) && (string)($state['Standby'] ?? '') !== self::STANDBY_ON) {
+                return true;
+            }
+            if ($this->state_error_code !== Null) {
+                return false;
+            }
+            $this->pause($interval);
+        }
+        return false;
+    }
+
+    function is_smart_course($device, $id)
+    {
+        $config = $this->get_device_configuration($device);
+        return !isset($config->Course->$id) && isset($config->SmartCourse->$id);
+    }
+
+    /**
+     * Умный курс в приложении LG сначала "скачивается" в машинку (washer/courseUpdate, в машинке хранится один
+     * скачанный курс), приложение ждёт завершения по washer/workList и только потом запускает (см. docs).
+     * true - курс скачан, можно слать Start.
+     */
+    function download_smart_course($device, $id, $params = Null)
+    {
+        $config = $this->get_device_configuration($device);
+        $entry = $config->SmartCourse->$id ?? Null;
+        $values = $entry ? $this->build_course_params($device, $id, $params) : Null;
+        if ($values === Null) {
+            debmes("download_smart_course: нет умного курса '$id' в конфиге модели", 'lgsmarthinq');
+            return false;
+        }
+        $name = (string)($entry->_comment ?? "SmartCourse $id");
+        $xml = $this->course_xml($id, $this->pack_course($device, $values), $name, $name);
+        $this->check_gateway();
+        $request = array(
+            'deviceId' => $device->deviceId,
+            'courseData' => base64_encode($xml),
+            'selectedCd' => $id,
+        );
+        $response = $this->lgedm_post($this->api_devices_root . "/washer/courseUpdate", $request, Null, 'lgedmRoot');
+        if (($response->returnCd ?? Null) != '0000') {
+            debmes("download_smart_course: courseUpdate вернул " . ($response->returnCd ?? 'пустой ответ'), 'lgsmarthinq');
+            return false;
+        }
+        $work_id = $response->workId ?? '';
+        if ($work_id === '') {
+            debmes("download_smart_course: в ответе нет workId, жду 5 с без проверки", 'lgsmarthinq');
+            $this->pause(5);
+            return true;
+        }
+        return $this->wait_work($device, $work_id);
+    }
+
+    # washer/workList: item.status 'C' - выполнено, 'A'/'E'/'O' - ошибка, иначе ждём
+    function wait_work($device, $work_id, $timeout = 30)
+    {
+        $this->check_gateway();
+        for ($i = 0; $i < $timeout; $i++) {
+            $response = $this->lgedm_post($this->api_devices_root . "/washer/workList",
+                array('deviceId' => $device->deviceId, 'workId' => $work_id), Null, 'lgedmRoot');
+            $status = $response->item->status ?? Null;
+            if ($status == 'C') {
+                return true;
+            }
+            if (in_array($status, array('A', 'E', 'O'), true)) {
+                debmes("wait_work: задача $work_id завершилась со статусом $status", 'lgsmarthinq');
+                return false;
+            }
+            $this->pause(1);
+        }
+        debmes("wait_work: задача $work_id не завершилась за $timeout с", 'lgsmarthinq');
+        return false;
+    }
+
+    # Дополнительные данные ThinQ2 (как в приложении LG). Формат ответа в документации не раскрыт, поэтому
+    # возвращается как есть; одна попытка без повторов.
+    function get_network_status($device)
+    {
+        $this->check_gateway();
+        $id = rawurlencode((string)$device->deviceId);
+        return $this->lgedm_get($this->api_root . "/service/devices/$id/network-status", array('deviceId' => $device->deviceId), Null, 1);
+    }
+
+    function get_energy_history($device, $count = 10)
+    {
+        $this->check_gateway();
+        $id = rawurlencode((string)$device->deviceId);
+        $url = $this->api_root . "/service/laundry/$id/energy-history?type=count&count=" . (int)$count . "&washerType=0&sorting=1";
+        return $this->lgedm_get($url, array('deviceId' => $device->deviceId), Null, 1);
     }
 
     function delete_permission_command($device)
@@ -922,33 +1124,35 @@ class LGAPI
 
     function gen_custom_course($device, $params)
     { # course = 3 is 'My programm'
-        $data = $this->pack_course($device, $params);
-        if ($data) {
-            $xml = new SimpleXMLElement('<COURSE/>');
-            $xml->addChild('DATA', $this->pack_course($device, $params));
-            $xml->addChild('ID', $device->Course);
-            $NAME = $xml->addChild('NAME', '');
-            $NAME->addChild('EN', 'My programm');
-            $DESCRIPTION = $xml->addChild('DESCRIPTION', '');
-            $DESCRIPTION->addChild('EN', 'Custom programm');
-            $result = $xml->asXML();
-            #debmes($result, 'lgsmarthinq');
-        } else {
+        $values = $this->build_course_params($device, $device->Course, $params);
+        $data = $this->pack_course($device, $values ?? (array)$params);
+        if (!$data) {
             debmes('can not create custom programm', 'lgsmarthinq');
         }
-        return base64_encode($result);
+        return base64_encode($this->course_xml($device->Course, $data, 'My programm', 'Custom programm'));
     }
 
+    # XML COURSE для washer/courseUpdate (теги из ControlWifi.action.CourseDownload.tag)
+    function course_xml($id, $data, $name, $description)
+    {
+        $esc = function ($value) {
+            return htmlspecialchars((string)$value, ENT_XML1 | ENT_COMPAT, 'UTF-8');
+        };
+        return '<?xml version="1.0"?>' . "\n" . '<COURSE><DATA>' . $esc($data) . '</DATA><ID>' . $esc($id) . '</ID>'
+            . '<NAME><EN>' . $esc($name) . '</EN></NAME><DESCRIPTION><EN>' . $esc($description) . '</EN></DESCRIPTION></COURSE>' . "\n";
+    }
+
+    /**
+     * Разбор данных мониторинга по Monitoring.protocol и Value конфигурации модели.
+     * Enum - текст значения (ключ локализации), Range - число, Reference - имя из списка (Course, Error...),
+     * Bit - байт целиком в свойстве самого поля (Option1/Option2) и каждый флаг отдельным свойством
+     * (Enum on/off - ключ локализации, иначе 0/1). Неизвестные значения отдаются как есть, без предупреждений.
+     */
     function decode_data($device, $data)
     {
-        #debmes($data,'lgsmarthinq');
         $configuration = $this->get_device_configuration($device);
-        #$localization  = $this->get_device_localization($device);
-        #debmes('local', 'lgsmarthinq');
-        #debmes($localization, 'lgsmarthinq');
-        #$locale = $this->country;
         $data = base64_decode($data);
-        $params = $configuration->Monitoring->protocol;
+        $params = $configuration->Monitoring->protocol ?? array();
         $decoded = array();
         foreach ($params as $param) {
             $key = $param->value;
@@ -959,136 +1163,197 @@ class LGAPI
         }
         $result = array();
         foreach ($decoded as $key => $decoded_value) {
-            $value = 0;
-            $item = $configuration->Value->$key;
-            $type = $item->type;
-            $id = $decoded_value;
+            $value = $decoded_value;
+            $item = $configuration->Value->$key ?? Null;
+            $type = $item->type ?? Null;
             if ($type == 'Enum') {
-                $value = $item->option->$decoded_value;
-            } else if ($type == 'Range') {
-                $value = $decoded_value;
+                $value = $item->option->$decoded_value ?? $decoded_value;
             } else if ($type == 'Reference') {
-                $new_key = $item->option[0];
-                if ($new_key) {
-                    $new_item = $configuration->$new_key->$decoded_value;
-                    if ($new_item && $new_item->name) {
-                        $value = $new_item->name;
-                    } else if ($new_item && $new_item->label) {
-                        $value = $new_item->label;
-                    }
-                }
+                $new_key = $item->option[0] ?? Null;
+                $new_item = $new_key ? ($configuration->$new_key->$decoded_value ?? Null) : Null;
+                $value = ($new_item->name ?? Null) ?: (($new_item->label ?? Null) ?: $decoded_value);
             } else if ($type == 'Bit') {
-                $bits = array();
-                for ($i = 0; $i < 8; $i++) {
-                    $bits[$i] = (ord($decoded_value) & (1 << $i)) >> $i;
-                }
+                $byte = (int)$decoded_value;
                 foreach ($item->option as $option) {
                     $bit_key = $option->value;
-                    $id = $bits[(string)$option->startbit];
-                    $new_item = $configuration->Value->$bit_key;
-                    $value = $new_item->option->$id;
-                    if (!$value) {
-                        $value = $option->default;
-                    }
-                    if (!$value) {
-                        $value = $id;
-                    }
-                    $result[$bit_key] = $value;
-                    #$result[$bit_key."_ID"]    = $id;
+                    $bit = ($byte >> $option->startbit) & 1;
+                    $result[$bit_key] = ($configuration->Value->$bit_key->option->$bit ?? Null) ?: $bit;
                 }
             }
             if ($key) {
                 $result[$key] = $value;
             }
-            if (isset($id)) {
-                #$result[$key."_ID"] = $id;
-            }
         }
-        #debmes($result, 'lgsmarthinq');
         return $result;
     }
 
 
+    # Конфигурация модели (LGAPI_configuration_<deviceType>.json): скачивается по modelJsonUrl, кешируется на
+    # сутки; при сбое скачивания берётся прежний файл. В пределах процесса держится 5 минут, чтобы не читать
+    # и не разбирать файл при каждом из нескольких обращений за одну команду.
     function get_device_configuration($device)
     {
-        $url = $device->modelJsonUrl;
-        $type = $device->deviceType;
+        $type = (string)($device->deviceType ?? '');
+        if (!preg_match('/^[A-Za-z0-9_-]+$/', $type)) {
+            return Null;
+        }
+        $now = time();
+        if (isset($this->config_memo[$type]) && ($now - $this->config_memo[$type][0]) < 300) {
+            return $this->config_memo[$type][1];
+        }
         $filename = __DIR__ . "/LGAPI_configuration_$type.json";
-        if ($url) {
-            $ch = curl_init($url);
-            curl_setopt($ch, CURLOPT_PROTOCOLS, CURLPROTO_HTTPS);
-            curl_setopt($ch, CURLOPT_CUSTOMREQUEST, 'GET');
-            curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-            curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
-            curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, false);
-            $response = curl_exec($ch);
-            curl_close($ch);
+        $result = Null;
+        clearstatcache(true, $filename);
+        $fresh = is_readable($filename) && ($now - filemtime($filename)) <= (24 * 60 * 60);
+        $url = $device->modelJsonUrl ?? Null;
+        if ($url && !$fresh) {
+            $response = $this->http_get($url);
             if ($response) {
                 $response = preg_replace('/^\x{feff}/u', '', $response);
-                file_put_contents($filename, $response);
-                #debmes($response, 'lgsmarthinq');
-                $result = json_decode($response);
-            }
-        } else {
-            if (file_exists($filename)) {
-                $content = file_get_contents($filename);
-                if ($content) {
-                    $result = json_decode($content);
+                $json = json_decode($response);
+                if (is_object($json)) {
+                    $this->write_file_atomic($filename, $response);
+                    $result = $json;
                 }
             }
         }
-
+        if ($result === Null && is_readable($filename)) {
+            $json = json_decode(preg_replace('/^\x{feff}/u', '', file_get_contents($filename)));
+            $result = is_object($json) ? $json : Null;
+        }
+        if ($result !== Null) {
+            $this->config_memo[$type] = array($now, $result);
+        }
         return $result;
     }
 
+    # Единственная точка обращения к API LG (lgedm_get/lgedm_post); отдельным методом, чтобы тесты подменяли сеть
+    function http_request($method, $url, $headers, $body)
+    {
+        $ch = curl_init($url);
+        curl_setopt($ch, CURLOPT_PROTOCOLS, CURLPROTO_HTTPS);
+        curl_setopt($ch, CURLOPT_CUSTOMREQUEST, $method);
+        curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
+        curl_setopt($ch, CURLOPT_POSTFIELDS, $body);
+        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+        curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
+        curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, false);
+        $response = curl_exec($ch);
+        curl_close($ch);
+        return $response;
+    }
+
+    function http_get($url)
+    {
+        if (!$url) {
+            return false;
+        }
+        $ch = curl_init($url);
+        curl_setopt($ch, CURLOPT_PROTOCOLS, CURLPROTO_HTTPS);
+        curl_setopt($ch, CURLOPT_CUSTOMREQUEST, 'GET');
+        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+        curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
+        curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, false);
+        curl_setopt($ch, CURLOPT_TIMEOUT, 20);
+        $response = curl_exec($ch);
+        curl_close($ch);
+        return $response;
+    }
+
+    function write_file_atomic($filename, $content)
+    {
+        $tmp = $filename . '.tmp' . getmypid();
+        if (file_put_contents($tmp, $content) === false || !rename($tmp, $filename)) {
+            @unlink($tmp);
+            debmes("не удалось записать $filename", 'lgsmarthinq');
+            return false;
+        }
+        return true;
+    }
+
+    function localization_file($device)
+    {
+        $type = (string)($device->deviceType ?? '');
+        return preg_match('/^[A-Za-z0-9_-]+$/', $type) ? __DIR__ . "/LGAPI_localization_$type.json" : Null;
+    }
+
+    function http_get_json($url)
+    {
+        $response = $this->http_get($url);
+        if (!$response) {
+            return Null;
+        }
+        $json = json_decode(preg_replace('/^\x{feff}/u', '', $response));
+        return is_object($json) ? $json : Null;
+    }
+
+    /**
+     * Языковой пакет устройства (pack: ключ @WM_... => текст). Скачивается по langPackProductTypeUri и
+     * langPackModelUri, сохраняется в LGAPI_localization_<deviceType>.json (кеш на сутки). Если скачать не
+     * удалось - отдаётся устаревший файл, если он есть.
+     */
     function get_device_localization($device)
     {
-
-        $type = $device->deviceType;
-        $filename = __DIR__ . "/LGAPI_localization_$type.json";
-        if (file_exists($filename) && (time() - filemtime($filename)) <= (24 * 60 * 60)) {
-            $content = file_get_contents($filename);
-            if ($content) {
-                $result = json_decode($content);
-            }
+        $filename = $this->localization_file($device);
+        if (!$filename) {
+            return Null;
         }
-
-        $url = $device->langPackProductTypeUri;
-        #debmes("lang url $url", 'lgsmarthinq');
-        if (!$result && $url) {
-            $ch = curl_init($url);
-            curl_setopt($ch, CURLOPT_PROTOCOLS, CURLPROTO_HTTPS);
-            curl_setopt($ch, CURLOPT_CUSTOMREQUEST, 'GET');
-            curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-            curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
-            curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, false);
-            $response = curl_exec($ch);
-            curl_close($ch);
-            if ($response) {
-                $response = preg_replace('/^\x{feff}/u', '', $response);
-                $result = json_decode($response);
-                $url = $device->langPackModelUri;
-                $ch = curl_init($url);
-                curl_setopt($ch, CURLOPT_PROTOCOLS, CURLPROTO_HTTPS);
-                curl_setopt($ch, CURLOPT_CUSTOMREQUEST, 'GET');
-                curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-                curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
-                curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, false);
-                $response = curl_exec($ch);
-                curl_close($ch);
-                $response = preg_replace('/^\x{feff}/u', '', $response);
-                $langPackModelUri = json_decode($response);
-                foreach ($langPackModelUri->pack as $key => $value) {
-                    $result->pack->$key = $value;
+        $cached = Null;
+        clearstatcache(true, $filename);
+        if (is_readable($filename)) {
+            $decoded = json_decode(file_get_contents($filename));
+            if (is_object($decoded)) {
+                $cached = $decoded;
+                if ((time() - filemtime($filename)) <= (24 * 60 * 60)) {
+                    return $cached;
                 }
-                $content = json_encode($result);
-                file_put_contents($filename, $content);
-                #debmes($response, 'lgsmarthinq');
-
             }
         }
-        #debmes($result->pack->"@WM_TITAN2_OPTION_ECO_HYBRID_W", 'lgsmarthinq');
+
+        $product_url = $device->langPackProductTypeUri ?? Null;
+        $model_url = $device->langPackModelUri ?? Null;
+        $product = $this->http_get_json($product_url);
+        $model = $this->http_get_json($model_url);
+        if (!$product && !$model) {
+            debmes("localization: не удалось скачать языковой пакет deviceType=" . $device->deviceType, 'lgsmarthinq');
+            return $cached;
+        }
+        $pack = new stdClass;
+        foreach (array($product, $model) as $source) {
+            foreach ((array)($source->pack ?? array()) as $key => $value) {
+                $pack->$key = $value;
+            }
+        }
+        $result = $product ? $product : new stdClass;
+        $result->pack = $pack;
+        $result->_language = $this->language;
+        if (($product_url && !$product) || ($model_url && !$model)) {
+            # один из пакетов не скачался: неполный результат не кешируем на сутки
+            debmes("localization: скачан не весь языковой пакет deviceType=" . $device->deviceType . ", файл не записан", 'lgsmarthinq');
+            return $cached ? $cached : $result;
+        }
+
+        $this->write_file_atomic($filename, json_encode($result, JSON_UNESCAPED_UNICODE));
         return $result;
+    }
+
+    # Для цикла опроса: убедиться, что файл локализации сохранён и свежий; при сбое повтор не чаще раза в час.
+    function save_device_localization($device)
+    {
+        $filename = $this->localization_file($device);
+        if (!$filename) {
+            return false;
+        }
+        clearstatcache(true, $filename);
+        if (is_readable($filename) && (time() - filemtime($filename)) <= (24 * 60 * 60)) {
+            return true;
+        }
+        $type = (string)$device->deviceType;
+        if (time() - ($this->localization_tried[$type] ?? 0) < 3600) {
+            return false;
+        }
+        $this->localization_tried[$type] = time();
+        return $this->get_device_localization($device) !== Null;
     }
 
     function get_api_error()
@@ -1119,38 +1384,69 @@ class LGAPI
 
     function make_start_programm($device, $course, $params)
     { #course=program
+        $values = $this->build_course_params($device, $course, $params);
+        if ($values === Null) {
+            debmes("make_programm: No course = $course", 'lgsmarthinq');
+            return Null;
+        }
+        return $this->pack_course($device, $values);
+    }
+
+    /**
+     * Значения для всех плейсхолдеров {{...}} шаблона ControlWifi->action->OperationStart->data.
+     * Источники для слота, по приоритету: явный $params -> default из Course/SmartCourse->function -> 0.
+     * Course/SmartCourse: по id курса. Обычный курс: Course=id, SmartCourse=0.
+     * Умный курс: Course=поле "Course" записи SmartCourse (базовый курс), SmartCourse=id.
+     * Option1/Option2 (type Bit): если явно не заданы, собираются из флагов по Value->OptionN->option.
+     */
+    function build_course_params($device, $course, $params = Null)
+    {
         $config = $this->get_device_configuration($device);
-        $template = $config->ControlWifi->action->OperationStart->data;
-        #debmes("make_programm: template = $template", 'lgsmarthinq');
-        #debmes("make_programm: config", 'lgsmarthinq');
-        #debmes($config, 'lgsmarthinq');
-        $course_config = $config->Course->$course;
-        if (!$course_config) {
-            $course_config = $config->SmartCourse->$course;
+        $template = $config->ControlWifi->action->OperationStart->data ?? '';
+        preg_match_all('/\{\{(\w+)\}\}/', $template, $matches);
+        $slots = array_unique($matches[1]);
+
+        $entry = $config->Course->$course ?? Null;
+        $is_smart = false;
+        if (!$entry) {
+            $entry = $config->SmartCourse->$course ?? Null;
+            $is_smart = (bool)$entry;
+        }
+        if (!$entry || !$slots) {
+            return Null;
         }
 
-        if ($course_config) {
-            if (isset($params)) {
-                $result = $this->pack_course($device, $params);
-            } else {
-                $course_name = $course_config->name;
-                #debmes("make_programm: Course name = $course_name", 'lgsmarthinq');
-                $items = $course_config->function;
-                $params = array();
-                foreach ($items as $item) {
-                    $name = $item->value;
-                    $value = $item->default;
-                    $params[$name] = $value;
-                }
-                $params['Course'] = $course;
-                $params['Option2'] = 3;
-                $result = $this->pack_course($device, $params);
-                #debmes($result, 'lgsmarthinq');
-            }
-        } else {
-            debmes("make_programm: No course = $course", 'lgsmarthinq');
+        $params = (array)$params;
+        $defaults = array();
+        foreach (($entry->function ?? array()) as $item) {
+            $defaults[$item->value] = $item->default;
         }
-        return $result;
+        # Option2: бит RemoteStart нужен для удалённого старта, InitialBit - служебный
+        $flag_defaults = array('InitialBit' => 1, 'RemoteStart' => 1);
+
+        $values = array();
+        foreach ($slots as $slot) {
+            if ($slot == 'Course') {
+                $values[$slot] = $is_smart ? ($entry->Course ?? 0) : $course;
+            } else if ($slot == 'SmartCourse') {
+                $values[$slot] = $is_smart ? $course : 0;
+            } else if (isset($params[$slot])) {
+                $values[$slot] = $params[$slot];
+            } else if (($config->Value->$slot->type ?? Null) == 'Bit') {
+                $byte = 0;
+                foreach ($config->Value->$slot->option as $bit) {
+                    $name = $bit->value;
+                    $flag = $params[$name] ?? $defaults[$name] ?? $flag_defaults[$name] ?? $bit->default ?? 0;
+                    if ($flag) {
+                        $byte |= 1 << $bit->startbit;
+                    }
+                }
+                $values[$slot] = $byte;
+            } else {
+                $values[$slot] = $defaults[$slot] ?? 0;
+            }
+        }
+        return $values;
     }
 
     function pack_course($device, $course_params = array())
@@ -1164,6 +1460,13 @@ class LGAPI
             }
             $template = preg_replace("/\{\{$key\}\}/", "$value", $template);
         }
+        return $this->pack_bytes($template);
+    }
+
+    # "[1,3,255,...]" (оставшиеся {{...}} = 0) -> base64 из байт
+    function pack_bytes($template)
+    {
+        $result = Null;
         $template = preg_replace("/\{\{\w+\}\}/", 0, $template);
         $template = preg_replace("/^\[|\]$/", '', $template);
         #debmes($template, 'lgsmarthinq');
