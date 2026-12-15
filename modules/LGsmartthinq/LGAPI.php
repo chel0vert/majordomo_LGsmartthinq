@@ -37,6 +37,14 @@ class LGAPI
     private $OAUTH_SECRET_KEY = "c053c2a6ddeb7ad97cb0eed0dcb31cf8";
     private $OAUTH_CLIENT_KEY = "LGAO221A02";
 
+    private $last_error_code = Null;
+    private $last_error_message = Null;
+    # коды returnCd/resultCode, для которых повтор запроса бессмысленнен - ошибка не временная
+    private $NON_RETRYABLE_RETURN_CODES = array('0009');
+    private $RETURN_CODE_MESSAGES = array(
+        '0009' => 'Device does not exist (deviceId не зарегистрирован в этом LG-аккаунте - устройство могли удалить/перепривязать)',
+    );
+
     function __construct($country, $language, $redirected_url=Null)
     {
         $this->country = $country;        # require
@@ -121,14 +129,24 @@ class LGAPI
             } else if ($code == '0000') {
                 $success = true;
                 $this->set_api_error(Null); # unset error
+                $this->last_error_code = Null;
+                $this->last_error_message = Null;
             } else if ($code == '0106') {
                 $success = true;
                 debmes('Is not connected','lgsmarthinq');
                 $this->set_api_error(Null); # unset error
+                $this->last_error_code = Null;
+                $this->last_error_message = Null;
             } else {
                 $this->set_api_error($response);
+                $this->last_error_code = $code;
+                $this->last_error_message = $this->return_code_message($code);
                 debmes("url: $url", 'lgsmarthinq');
                 debmes("Error response: $response", 'lgsmarthinq');
+                if (in_array($code, $this->NON_RETRYABLE_RETURN_CODES)) {
+                    debmes("LG API вернул код '$code' (".$this->last_error_message."), повторять запрос бессмысленно - прекращаю попытки", 'lgsmarthinq');
+                    break;
+                }
                 debmes("Do request againg. Try: $try", 'lgsmarthinq');
                 #echo $response;
                 #echo "\n";
@@ -189,10 +207,18 @@ class LGAPI
             } else if ($code == '0000') {
                 $success = true;
                 $this->set_api_error(Null); # unset error
+                $this->last_error_code = Null;
+                $this->last_error_message = Null;
             } else {
                 $this->set_api_error($response);
+                $this->last_error_code = $code;
+                $this->last_error_message = $this->return_code_message($code);
                 debmes("url: $url", 'lgsmarthinq');
                 debmes("Error response: $response", 'lgsmarthinq');
+                if (in_array($code, $this->NON_RETRYABLE_RETURN_CODES)) {
+                    debmes("LG API вернул код '$code' (".$this->last_error_message."), повторять запрос бессмысленно - прекращаю попытки", 'lgsmarthinq');
+                    break;
+                }
                 debmes("Do request againg. Try: $try", 'lgsmarthinq');
                 #echo $response;
                 #echo "\n";
@@ -1072,7 +1098,23 @@ class LGAPI
 
     function set_api_error($error)
     {
+        $this->error = $error;
         return $this->error;
+    }
+
+    function return_code_message($code)
+    {
+        return isset($this->RETURN_CODE_MESSAGES[$code]) ? $this->RETURN_CODE_MESSAGES[$code] : "неизвестный код ответа LG API";
+    }
+
+    function get_last_error_code()
+    {
+        return $this->last_error_code;
+    }
+
+    function get_last_error_message()
+    {
+        return $this->last_error_message;
     }
 
     function make_start_programm($device, $course, $params)
