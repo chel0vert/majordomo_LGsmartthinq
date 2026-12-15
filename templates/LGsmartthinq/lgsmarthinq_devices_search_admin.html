@@ -1,8 +1,48 @@
 
 <!-- table lgsmarthinq_devices search -->
-<!--<p>
-<a href="?view_mode=edit_lgsmarthinq_devices&data_source=<#DATA_SOURCE#>" class="btn btn-default"><i class="glyphicon glyphicon-plus"></i> <#LANG_ADD#></a>
-</p>-->
+<div class="alert alert-info">
+ <p><b>LGsmartthinq</b> — управление бытовой техникой LG через облачный API SmartThinQ.
+ Команды (старт/стоп стирки и т.п.) шлются через <code>LGAPI.php</code>, фоновый демон
+ <code>scripts/cycle_LGsmartthinq.php</code> держит токен авторизации свежим и периодически
+ опрашивает состояние устройств.</p>
+
+ <p>[ <a href="#" onClick="$('#module_setup_help').toggle();return false;">настройка модуля и откуда берутся устройства в списке ниже</a> ]</p>
+ <div style="display:none" id="module_setup_help">
+  <p><b>Настройка (один раз):</b></p>
+  <ol>
+   <li>Наверху страницы раздела (ссылка &laquo;<#LANG_SETUP#>&raquo;) заполнить Country
+   (например <code>RU</code>) и Language (например <code>ru-RU</code>), нажать &laquo;Обновить&raquo;
+   — появится ссылка &laquo;Authorization URL&raquo;.</li>
+   <li>Перейти по ней, залогиниться в аккаунт LG ThinQ; после входа браузер перекинет на
+   служебный <code>redirect_uri</code> — скопировать итоговый адрес из адресной строки целиком
+   и вставить в поле &laquo;Redirected url&raquo;, снова нажать &laquo;Обновить&raquo;. Модуль
+   обменяет его на access/refresh токены (<code>LGAPI::login()</code>) и сохранит их в своих
+   настройках.</li>
+   <li>Указать &laquo;Refresh period(sec)&raquo; — как часто демон опрашивает устройства и
+   обновляет токен. <code>0</code> или пусто — опрос выключен.</li>
+   <li>Запустить (или перезапустить) <code>scripts/cycle_LGsmartthinq.php</code> — например через
+   контроль модулей Majordomo.</li>
+  </ol>
+  <p><b>Откуда берутся устройства в списке ниже:</b> руками они не добавляются (кнопка
+  &laquo;Добавить&raquo; не используется) — каждый опрос (<code>processCycle()</code>) читает из
+  привязанного аккаунта LG список &laquo;домов&raquo; и устройств в них и сам добавляет новые
+  записи сюда с именем из LG-аккаунта. Если список пуст — проверить токены и Refresh period
+  (шаги выше) и подождать хотя бы один цикл опроса демона.</p>
+  <p><b>Как настроить конкретное устройство:</b> открыть его из списка ниже (кнопка
+  &laquo;редактировать&raquo;):</p>
+  <ul>
+   <li>вкладка &laquo;<#LANG_GENERAL#>&raquo; — ручная кнопка Старт/Стоп для проверки и (редко
+   нужная) привязка всего устройства к объекту Majordomo;</li>
+   <li>вкладка &laquo;<#LANG_DATA#>&raquo; — список значений устройства; опрос сам пишет сюда
+   текущее состояние, и сюда же добавляются строки <code>command</code>/<code>status</code> с
+   привязкой к объекту/свойству Majordomo — изменение этого свойства (<code>sg()</code>) запускает
+   или останавливает стирку;</li>
+   <li>вкладка &laquo;Описание работы&raquo; — подробно, как слать команды (3 способа) и откуда
+   брать коды курсов и параметры своей программы.</li>
+  </ul>
+  <p>Подробности и ссылки на код — в <code>README.md</code> в корне репозитория.</p>
+ </div>
+</div>
 <table width=100% border=0><tr>
 <td valign=top>
 <!-- results -->

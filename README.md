@@ -1,0 +1,176 @@
+# LGsmartthinq — запуск стирки командой
+
+Модуль Majordomo для управления стиральной машиной LG через SmartThinQ API
+(`modules/LGsmartthinq/LGAPI.php` — сырой клиент API, `modules/LGsmartthinq/LGsmartthinq.class.php` — обвязка модуля).
+
+## 1. Как запустить команду
+
+Есть три равнозначных способа, все дергают один и тот же код
+(`LGsmartthinq.class.php`: `start_wash`, `stop_wash`, `wake_up_device`, `power_off_device`,
+`set_custom_program`).
+
+### 1.1. Через связанное свойство объекта (без кода)
+
+Это штатный механизм Majordomo "linkedobject". В админке модуля (`data_source=lgsmarthinq_values`,
+вкладка "Данные" на карточке устройства) у значения с `TITLE='command'` или `TITLE='status'`
+прописывается `LINKED_OBJECT`/`LINKED_PROPERTY` — внешний объект/свойство, которое будет это
+значение менять. Дальше из сценария/голосового навыка/крона:
+
+```php
+sg("washer.command", "Start");          // запустить программу, заданную в washer.Programm
+sg("washer.command", "Stop");           // остановить
+sg("washer.command", "WakeUp");
+sg("washer.command", "Off");
+sg("washer.command", "SetCustomProgramm");   // прописать свою программу без старта
+sg("washer.command", "StartCustomProgramm"); // прописать и сразу запустить свою программу
+// либо
+sg("washer.status", 1);   // = Start
+sg("washer.status", 0);   // = Stop
+```
+
+Перед `Start`/`StartCustomProgramm` на объекте `washer` должно быть выставлено свойство
+`Programm` — это код курса (см. раздел 2). Для кастомной программы (`SetCustomProgramm`/
+`StartCustomProgramm`) дополнительно читаются `washer.SetWash`, `SetSpinSpeed`, `SetWaterTemp`,
+`SetRinseOption`, `SetReserve_Time_H`, `SetReserve_Time_M`, `SetLoadItem`, `SetOption1`,
+`SetOption2`, `SetSmartCourse` (см. раздел 3, откуда брать значения).
+
+Код: `LGsmartthinq.class.php:propertySetHandle()`.
+
+### 1.2. Прямой вызов метода модуля (из сценария/крона/другого модуля)
+
+Без танцев с `sg`/`gg` — сразу методом, с `device_id` записи из таблицы `lgsmarthinq_devices`:
+
+```php
+// запустить стандартный курс по коду
+callMethodSafe("LGsmartthinq.start_wash", array($device_id, $course));
+
+// запустить свою программу с параметрами
+callMethodSafe("LGsmartthinq.start_wash", array($device_id, $course, array(
+    'Course'         => $course,
+    'Wash'           => 4,
+    'SpinSpeed'      => 5,
+    'WaterTemp'      => 2,
+    'RinseOption'    => 1,
+    'Reserve_Time_H' => 0,
+    'Reserve_Time_M' => 0,
+    'LoadItem'       => 0,
+    'Option1'        => 3,
+    'Option2'        => 0,
+    'SmartCourse'    => 0,
+)));
+
+callMethodSafe("LGsmartthinq.stop_wash", array($device_id));
+callMethodSafe("LGsmartthinq.wake_up_device", array($device_id));
+callMethodSafe("LGsmartthinq.power_off_device", array($device_id));
+callMethodSafe("LGsmartthinq.set_custom_program", array($device_id, $course, $params)); // прописать без старта
+```
+
+`$device_id` — это `ID` записи в таблице `lgsmarthinq_devices` (не `deviceId` из API LG), его видно
+в списке устройств в админке модуля или `SELECT ID FROM lgsmarthinq_devices`.
+
+### 1.3. Кнопка в панели модуля
+
+На карточке устройства (админка модуля → список устройств → редактирование конкретного
+устройства) есть блок "Стирка": поле с кодом программы и кнопки "Старт"/"Стоп". Дергает
+`start_wash`/`stop_wash` напрямую, без параметров кастомной программы — для быстрой проверки
+стандартных курсов руками.
+
+## 2. Как получить список курсов (программ) устройства
+
+LG не хранит список курсов в самом модуле — он приходит с сервера LG вместе с описанием модели
+и кэшируется на диск при первом обращении:
+
+- `modules/LGsmartthinq/LGAPI_configuration_<deviceType>.json` — конфигурация модели
+  (`LGAPI.php:get_device_configuration()`). Качается по `$device->modelJsonUrl`, который приходит
+  в списке устройств аккаунта (`LGAPI::get_homes()` / `set_devices()`).
+- `modules/LGsmartthinq/LGAPI_localization_<deviceType>.json` — локализация подписей
+  (`LGAPI.php:get_device_localization()`). Качается по `$device->langPackProductTypeUri` +
+  `$device->langPackModelUri`.
+
+Оба файла появляются в `modules/LGsmartthinq/` сами по себе, как только модуль хоть раз дернул
+`get_device_configuration()`/`get_device_localization()` для устройства (это происходит при
+`start_command`/`send_command`, которые используются во всех трёх способах выше).
+
+Что смотреть в `LGAPI_configuration_<deviceType>.json`:
+
+- `Course` — объект вида `{ "<код курса>": { "name": "<ключ локализации или имя>", "function": [...] }, ... }`.
+  Ключи объекта (`"0"`, `"1"`, `"3"`, ...) — это и есть значения, которые нужно подставлять как
+  `Programm`/`Course` в разделах 1.1/1.2. Поле `name` у каждого курса — либо готовая строка, либо
+  ключ вида `@WM_...`, который нужно разворачивать через локализацию (`pack-><key>` в
+  `LGAPI_localization_<deviceType>.json`).
+- `SmartCourse` — то же самое, но для "умных" курсов; проверяется модулем, если курса нет в `Course`
+  (`LGAPI.php:make_start_programm()`).
+- Курс "Моя программа" (кастомный, под которую пишутся свои параметры) — это тоже просто один из
+  кодов в `Course`/`SmartCourse`, он ничем структурно не отличается от остальных, кроме названия.
+  Для конкретной модели его код нужно смотреть в этом же JSON (в коде пример для модели
+  F2J7HSR2S — код `3`, см. комментарий в `propertySetHandle()`).
+
+Практически, чтобы получить список курсов для своей машинки:
+
+1. Один раз дернуть любую команду (например кнопку "Старт"/"Стоп" из раздела 1.3, или
+   `set_devices()`/`processCycle()` через `cycle_LGsmartthinq.php`) — появятся файлы
+   `LGAPI_configuration_*.json` и `LGAPI_localization_*.json`.
+2. Открыть `LGAPI_configuration_<deviceType>.json`, пройтись по ключам `Course` (и `SmartCourse`),
+   для каждого взять `name`.
+3. Если `name` выглядит как `@WM_...` — найти такой же ключ в `pack` внутри
+   `LGAPI_localization_<deviceType>.json`, там будет человекочитаемое название на нужном языке
+   (`x-language-code`/`x-country-code` из настроек модуля).
+
+Код для справки: `LGAPI.php:915` (`decode_data`, оттуда же видно, как курс резолвится в имя через
+`Reference`-тип значения, когда устройство само сообщает текущий выбранный курс при опросе
+состояния), `LGAPI.php:1077` (`make_start_programm`), `LGAPI.php:1113` (`pack_course`).
+
+## 3. Какие параметры нужны для своей программы и откуда их брать
+
+Свою ("кастомную") программу можно запустить двумя путями из раздела 1 — `StartCustomProgramm`/
+`set_custom_program`/`start_wash($device_id, $course, $params)` с `$params`. Назначение полей:
+
+| Параметр          | Что это                                             |
+|-------------------|------------------------------------------------------|
+| `Course`          | код курса (см. раздел 2); для своей программы — код "Моя программа" |
+| `Wash`            | тип стирки (интенсивность/режим)                      |
+| `SpinSpeed`       | скорость отжима                                       |
+| `WaterTemp`       | температура воды                                      |
+| `RinseOption`     | режим полоскания                                      |
+| `Reserve_Time_H`  | отложенный старт, часы                                |
+| `Reserve_Time_M`  | отложенный старт, минуты                              |
+| `LoadItem`        | тип загрузки/предмета                                 |
+| `Option1`         | доп. опция 1 (значение зависит от модели)             |
+| `Option2`         | доп. опция 2 (значение зависит от модели)             |
+| `SmartCourse`     | код умного курса, если применяется                    |
+
+Откуда брать допустимые значения для каждого параметра — из того же
+`LGAPI_configuration_<deviceType>.json` (раздел 2):
+
+1. В `Course->"<код вашей программы>"->function` — список полей, которые реально участвуют в этом
+   курсе, и их значения по умолчанию (`value` = имя параметра из таблицы выше, `default` = значение
+   по умолчанию). Если какое-то поле отсутствует в `function` для этого курса — его можно не
+   передавать (возьмётся дефолт).
+2. В `Value-><имя параметра>` — описание допустимых значений:
+   - `type: "Enum"` → `option` — объект `{ "<код>": "<подпись>" }`, нужный `<код>` и есть значение,
+     которое ставится в параметр; подпись (если это снова ключ `@...`) резолвится через
+     `pack` из `LGAPI_localization_<deviceType>.json`, как и для курсов.
+   - `type: "Range"` → значение передаётся как число напрямую (границы/шаг смотреть в самом JSON
+     под этим ключом — структура не захардкожена в коде модуля, читать как есть).
+   - `type: "Bit"`/`"Reference"` — используются модулем только при разборе текущего состояния
+     машинки (`decode_data`), для отправки команды не нужны.
+
+Короче: правильный источник значений — конфигурация именно вашей модели, а не числа "на глаз".
+Самый быстрый способ её увидеть вживую — включить штатный цикл опроса
+(`scripts/cycle_LGsmartthinq.php`) и посмотреть, какие значения он сам записывает в
+`lgsmarthinq_values` после запуска обычного (не кастомного) курса руками с фирменного приложения
+LG ThinQ — это и есть корректный набор параметров для данной машинки и курса, который можно взять
+за основу и поменять нужные поля.
+
+## 4. Где что лежит (шпаргалка по коду)
+
+- `modules/LGsmartthinq/LGAPI.php` — сырой HTTP-клиент LG SmartThinQ (gateway/oauth/monitor/control).
+- `modules/LGsmartthinq/LGsmartthinq.class.php` — обвязка модуля Majordomo:
+  - `propertySetHandle()` — реакция на связанное свойство (способ 1.1);
+  - `start_wash()`, `stop_wash()`, `wake_up_device()`, `power_off_device()`, `set_custom_program()` —
+    прямые методы (способ 1.2), их же вызывает UI-кнопка (способ 1.3);
+  - `processCycle()` — опрос состояния устройств, вызывается из `scripts/cycle_LGsmartthinq.php`.
+- `scripts/cycle_LGsmartthinq.php` — демон: держит токены свежими и раз в `API_REFRESH_PERIOD`
+  секунд опрашивает устройства.
+- `templates/LGsmartthinq/lgsmarthinq_devices_edit_default.html` +
+  `modules/LGsmartthinq/lgsmarthinq_devices_edit.inc.php` — карточка устройства и кнопка "Стирка".
