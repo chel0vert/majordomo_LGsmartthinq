@@ -33,6 +33,60 @@ callMethodSafe("LGsmartthinq.wake_up_device", array(<#ID#>));
 callMethodSafe("LGsmartthinq.power_off_device", array(<#ID#>));
 callMethodSafe("LGsmartthinq.set_custom_program", array(<#ID#>, $course, $params)); // прописать без старта</pre>
 
+<p>Пример с реальными значениями (модель TITAN2/WTWS3, <code>deviceType=201</code>, курс
+<code>7</code> — &laquo;Mix&raquo;/смешанная стирка, своего отдельного курса &laquo;Моя
+программа&raquo; в конфиге этой модели нет, см. раздел про параметры ниже):</p>
+<pre>$course = 7; // Course->"7" в LGAPI_configuration_201.json = Mix
+$params = array(
+    'Course'         => 7,
+    'Wash'           => 3,  // Normal
+    'SpinSpeed'      => 7,  // 1000 об/мин
+    'WaterTemp'      => 4,  // 40°C
+    'RinseOption'    => 1,  // обычное полоскание
+    'Reserve_Time_H' => 0,
+    'Reserve_Time_M' => 0,
+    'LoadItem'       => 0,
+    'Option1'        => 0,  // доп. флаги выключены (TurboWash/Steam/PreWash/... см. таблицу ниже)
+    'Option2'        => 3,  // InitialBit+RemoteStart, без DoorLock/ChildLock - как обычный старт
+    'SmartCourse'    => 0,
+);
+callMethodSafe("LGsmartthinq.start_wash", array(<#ID#>, $course, $params));</pre>
+<p class="help-block">Значения <code>Wash</code>/<code>SpinSpeed</code>/<code>WaterTemp</code>/
+<code>RinseOption</code> для курса 7 взяты из его собственных дефолтов в
+<code>Course-&gt;"7"-&gt;function</code>; <code>Option1</code>/<code>Option2</code> — из таблицы
+битов ниже. Для своей машинки/курса значения могут быть другими — см. выпадающие списки ниже.</p>
+
+<p><b>Как формируются данные команды Start.</b> Байты берутся строго по шаблону из конфига модели
+<code>ControlWifi-&gt;action-&gt;OperationStart-&gt;data</code>:
+<code>[{{Course}},{{Wash}},{{SpinSpeed}},{{WaterTemp}},{{RinseOption}},0,{{Reserve_Time_H}},{{Reserve_Time_M}},{{LoadItem}},{{Option1}},{{Option2}},0,{{SmartCourse}},0]</code>.
+Каждый <code>{{слот}}</code> заполняется по приоритету: явное значение в <code>$params</code> →
+значение по умолчанию из <code>Course/SmartCourse-&gt;&lt;id&gt;-&gt;function</code> → <code>0</code>.
+<code>Option1</code>/<code>Option2</code> (тип <code>Bit</code>) если не заданы числом, собираются из флагов:
+флаги курса по умолчанию (например у курса 6 <code>PreWash=1</code> → <code>Option1=64</code>, у курса 10
+<code>Steam=1</code> → <code>Option1=128</code>), можно переопределить именем флага в <code>$params</code>
+(<code>'Steam' =&gt; 1</code>) или задать байт целиком (<code>'Option1' =&gt; 65</code>);
+<code>Option2</code> по умолчанию = 3 (RemoteStart + InitialBit).</p>
+
+<p><b>Работа со SmartCourse</b> (26 &laquo;умных&raquo; курсов этой модели, полный список и коды —
+в выпадающем списке ниже). Запускаются <i>тем же самым</i> <code>start_wash()</code> — просто
+передаётся id курса из <code>SmartCourse</code> вместо <code>Course</code>.
+<code>build_course_params()</code> в <code>LGAPI.php</code> ищет id сначала в <code>Course</code>, затем в
+<code>SmartCourse</code> (поэтому id в двух списках не должны совпадать — для этой модели не совпадают)
+и заполняет слоты по записи курса из конфига: у умного курса есть собственное поле
+<code>"Course"</code> (базовый курс), и в payload уходит <code>Course = &lt;это поле&gt;</code>,
+<code>SmartCourse = &lt;id&gt;</code> (в <code>Monitoring</code> это байт &laquo;Download Course Index&raquo;).
+Например Wool (id 75, <code>"Course": 27</code>) даёт <code>[27,3,5,4,1,0,0,0,0,0,3,0,75,0]</code>.
+Слоты <code>Course</code>/<code>SmartCourse</code> всегда определяются по id, переданному в
+<code>start_wash()</code>, — значения этих ключей в <code>$params</code> игнорируются.</p>
+<pre>// проще всего - без $params: всё возьмётся из конфига курса
+callMethodSafe("LGsmartthinq.start_wash", array(<#ID#>, 75)); // SmartCourse->"75" = Wool (Шерсть)
+
+// либо с переопределением отдельных слотов (остальные - из конфига курса)
+callMethodSafe("LGsmartthinq.start_wash", array(<#ID#>, 75, array(
+    'SpinSpeed' => 7,  // 1000 об/мин вместо 800 по умолчанию для Wool
+    'Steam'     => 1,  // включить флаг Steam -> бит 7 в Option1
+)));</pre>
+
 <p><b>3. Кнопка на вкладке &laquo;<#LANG_GENERAL#>&raquo;</b> этой карточки — поле с кодом
 программы и кнопки &laquo;Старт&raquo;/&laquo;Стоп&raquo;, для быстрой проверки руками.</p>
 
@@ -62,25 +116,180 @@ callMethodSafe("LGsmartthinq.set_custom_program", array(<#ID#>, $course, $params
 <h4>Какие параметры нужны для своей программы и откуда их брать</h4>
 <table class="table table-striped" style="max-width:700px">
  <tr><th>Параметр</th><th>Что это</th></tr>
- <tr><td><code>Course</code></td><td>код курса (для своей программы — код &laquo;Моя программа&raquo;)</td></tr>
+ <tr><td><code>Course</code></td><td>код курса (для своей программы — код &laquo;Моя программа&raquo;, см. раздел выше)</td></tr>
  <tr><td><code>Wash</code></td><td>тип стирки</td></tr>
  <tr><td><code>SpinSpeed</code></td><td>скорость отжима</td></tr>
  <tr><td><code>WaterTemp</code></td><td>температура воды</td></tr>
  <tr><td><code>RinseOption</code></td><td>режим полоскания</td></tr>
  <tr><td><code>Reserve_Time_H</code> / <code>Reserve_Time_M</code></td><td>отложенный старт, часы/минуты</td></tr>
  <tr><td><code>LoadItem</code></td><td>тип загрузки</td></tr>
- <tr><td><code>Option1</code> / <code>Option2</code></td><td>доп. опции, зависят от модели</td></tr>
- <tr><td><code>SmartCourse</code></td><td>код умного курса, если применяется</td></tr>
+ <tr><td><code>Option1</code> / <code>Option2</code></td><td>доп. опции — не одно значение, а сумма битов-флагов (см. ниже)</td></tr>
+ <tr><td><code>SmartCourse</code></td><td>код умного курса, если применяется (см. раздел выше)</td></tr>
 </table>
-<p>Допустимые значения каждого параметра — там же, в <code>LGAPI_configuration_&lt;deviceType&gt;.json</code>:</p>
-<ul>
- <li><code>Course-&gt;"&lt;код программы&gt;"-&gt;function</code> — какие поля реально участвуют
- в этом курсе и их значения по умолчанию;</li>
- <li><code>Value-&gt;&lt;имя параметра&gt;</code> — для <code>type:"Enum"</code> список
- <code>option</code> (код → подпись, подпись резолвится через локализацию так же, как название
- курса); для <code>type:"Range"</code> значение передаётся числом напрямую.</li>
-</ul>
-<p>Самый быстрый способ увидеть корректные значения для конкретной модели и курса — запустить
+
+<p><b>Допустимые значения</b> — ниже, для конкретной подключённой модели (TITAN2 / WTWS3,
+<code>deviceType=201</code>), взяты из <code>Value-&gt;&lt;имя параметра&gt;-&gt;option</code> в
+<code>docs/LGAPI_configuration_201.json</code> (лежит в репозитории как референс). Подписи LG
+(ключи вида <code>@WM_...</code>) в репозитории не разворачиваются — файла локализации нет, текст
+рядом с кодом ниже это <i>расшифровка по названию ключа</i>, не официальный перевод LG. Для другой
+модели открой свой собственный <code>LGAPI_configuration_&lt;deviceType&gt;.json</code> (раздел
+выше, "Как получить список курсов") — набор значений может отличаться.</p>
+
+<div class="form-group">
+ <label class="control-label">Course — код курса (из <code>Course-&gt;*-&gt;name</code>):</label>
+ <select class="form-control" style="max-width:500px">
+  <option value="1" title="Cotton">1 — Хлопок (Cotton)</option>
+  <option value="2" title="Easy Care">2 — Лёгкий уход (Easy Care)</option>
+  <option value="4" title="Cotton+">4 — Хлопок+ (Cotton+)</option>
+  <option value="5" title="Duvet">5 — Одеяла/пуховые изделия (Duvet)</option>
+  <option value="6" title="Stain Care">6 — Выведение пятен (Stain Care)</option>
+  <option value="7" selected title="Mix">7 — Смешанная стирка (Mix) — используется в примере выше</option>
+  <option value="8" title="Sports Wear">8 — Спортивная одежда (Sports Wear)</option>
+  <option value="9" title="Silent Wash">9 — Тихая стирка (Silent Wash)</option>
+  <option value="10" title="Allergy Care">10 — Антиаллергенная стирка (Allergy Care)</option>
+  <option value="11" title="Gentle Care">11 — Деликатный уход (Gentle Care)</option>
+  <option value="12" title="Speed 14">12 — Быстрая стирка 14 мин (Speed 14)</option>
+  <option value="13" title="Steam Refresh">13 — Паровое освежение (Steam Refresh)</option>
+  <option value="18" title="Tub Clean">18 — Чистка барабана (Tub Clean)</option>
+  <option value="32" title="Delicate">32 — Деликатная стирка (Delicate)</option>
+ </select>
+ <p class="help-block">Своего отдельного курса &laquo;Моя программа&raquo; у этой модели нет —
+ параметры (<code>Wash</code>/<code>SpinSpeed</code>/...) переопределяются поверх одного из
+ обычных курсов через <code>$params</code> (см. пример выше), а не записываются в отдельный слот.
+ Плюс отдельно есть <code>SmartCourse</code> (26 &laquo;умных&raquo; курсов, тот же принцип) —
+ полный список смотреть в <code>docs/LGAPI_configuration_201.json</code>.</p>
+</div>
+
+<div class="form-group">
+ <label class="control-label">SmartCourse — код &laquo;умного&raquo; курса (из <code>SmartCourse-&gt;*-&gt;name</code>):</label>
+ <select class="form-control" style="max-width:500px">
+  <option value="51" title="Baby Wear">51 — Детская одежда (Baby Wear)</option>
+  <option value="52" title="Kids Wear">52 — Одежда для детей постарше (Kids Wear)</option>
+  <option value="53" title="School Uniform">53 — Школьная форма (School Uniform)</option>
+  <option value="54" title="Swimming Wear">54 — Купальники/плавки (Swimming Wear)</option>
+  <option value="55" title="Rainy Season">55 — Сезон дождей (Rainy Season)</option>
+  <option value="56" title="Gym Clothes">56 — Спортивная форма (Gym Clothes)</option>
+  <option value="57" title="Jeans">57 — Джинсы (Jeans)</option>
+  <option value="58" title="Blanket">58 — Пледы/одеяла (Blanket)</option>
+  <option value="59" title="Sweat Stain">59 — Пятна пота (Sweat Stain)</option>
+  <option value="60" title="Deodorization">60 — Устранение запаха (Deodorization)</option>
+  <option value="62" title="Single Garment">62 — Одна вещь (Single Garment)</option>
+  <option value="63" title="Color Protection">63 — Защита цвета (Color Protection)</option>
+  <option value="64" title="Noise Minimize">64 — Минимальный шум (Noise Minimize)</option>
+  <option value="72" title="Hygiene">72 — Гигиеническая стирка (Hygiene)</option>
+  <option value="73" title="Small Load">73 — Маленькая загрузка (Small Load)</option>
+  <option value="74" title="Lingerie">74 — Бельё (Lingerie)</option>
+  <option value="75" selected title="Wool">75 — Шерсть (Wool) — используется в примере выше</option>
+  <option value="77" title="Cold Wash">77 — Холодная стирка (Cold Wash)</option>
+  <option value="100" title="Rinse+Spin">100 — Полоскание + отжим (Rinse+Spin)</option>
+  <option value="101" title="Lightly Soiled Items">101 — Слабозагрязнённые вещи (Lightly Soiled Items)</option>
+  <option value="102" title="Minimize Detergent Residue">102 — Минимум остатков порошка (Minimize Detergent Residue)</option>
+  <option value="103" title="1Hr. Wash">103 — Стирка за 1 час (1Hr. Wash)</option>
+  <option value="105" title="Steam Care">105 — Паровой уход (Steam Care)</option>
+  <option value="107" title="Sleeve Hems and Collars">107 — Манжеты и воротники (Sleeve Hems and Collars)</option>
+  <option value="108" title="Juice and Food Stains">108 — Пятна от еды и сока (Juice and Food Stains)</option>
+  <option value="111" title="Minimize Wrinkles">111 — Минимум сминания (Minimize Wrinkles)</option>
+ </select>
+ <p class="help-block">Как запускать умный курс — см. &laquo;Работа со SmartCourse&raquo; выше: в
+ <code>start_wash()</code> передаётся его id, слоты <code>Course</code> (базовый курс из поля
+ <code>"Course"</code> записи) и <code>SmartCourse</code> (этот id) заполняются автоматически.</p>
+</div>
+
+<div class="form-group">
+ <label class="control-label">Wash — тип стирки:</label>
+ <select class="form-control" style="max-width:500px">
+  <option value="0" title="не задано">0 — не задано (по умолчанию)</option>
+  <option value="1" title="Turbo Wash">1 — турбостирка (Turbo Wash)</option>
+  <option value="2" title="Time Save">2 — экономия времени (Time Save)</option>
+  <option value="3" title="Normal">3 — обычная (Normal)</option>
+  <option value="4" title="Intensive">4 — интенсивная (Intensive)</option>
+ </select>
+</div>
+
+<div class="form-group">
+ <label class="control-label">SpinSpeed — скорость отжима:</label>
+ <select class="form-control" style="max-width:500px">
+  <option value="0" title="не задано">0 — не задано (по умолчанию)</option>
+  <option value="1" title="No Spin">1 — без отжима</option>
+  <option value="2" title="400 rpm">2 — 400 об/мин</option>
+  <option value="3" title="600 rpm">3 — 600 об/мин</option>
+  <option value="4" title="700 rpm">4 — 700 об/мин</option>
+  <option value="5" title="800 rpm">5 — 800 об/мин</option>
+  <option value="6" title="900 rpm">6 — 900 об/мин</option>
+  <option value="7" title="1000 rpm">7 — 1000 об/мин</option>
+  <option value="8" title="1100 rpm">8 — 1100 об/мин</option>
+  <option value="9" title="1200 rpm">9 — 1200 об/мин</option>
+  <option value="10" title="1400 rpm">10 — 1400 об/мин</option>
+  <option value="11" title="1600 rpm">11 — 1600 об/мин</option>
+  <option value="255" title="Max">255 — максимальная скорость</option>
+ </select>
+</div>
+
+<div class="form-group">
+ <label class="control-label">WaterTemp — температура воды:</label>
+ <select class="form-control" style="max-width:500px">
+  <option value="0" title="не задано">0 — не задано (по умолчанию)</option>
+  <option value="1" title="Cold">1 — холодная вода</option>
+  <option value="2" title="20°C">2 — 20°C</option>
+  <option value="3" title="30°C">3 — 30°C</option>
+  <option value="4" title="40°C">4 — 40°C</option>
+  <option value="5" title="50°C">5 — 50°C</option>
+  <option value="6" title="60°C">6 — 60°C</option>
+  <option value="7" title="95°C">7 — 95°C</option>
+ </select>
+</div>
+
+<div class="form-group">
+ <label class="control-label">RinseOption — режим полоскания:</label>
+ <select class="form-control" style="max-width:500px">
+  <option value="0" title="не задано">0 — не задано (по умолчанию)</option>
+  <option value="1" title="Normal">1 — обычное полоскание</option>
+  <option value="2" title="Rinse+">2 — полоскание+ (одно доп. полоскание)</option>
+  <option value="3" title="Rinse++">3 — полоскание++ (два доп. полоскания)</option>
+  <option value="4" title="Normal+Hold">4 — обычное полоскание с задержкой слива (Hold)</option>
+  <option value="5" title="Rinse+Hold">5 — полоскание+ с задержкой слива (Hold)</option>
+ </select>
+</div>
+
+<div class="form-group">
+ <label class="control-label">LoadItem — тип/уровень загрузки:</label>
+ <select class="form-control" style="max-width:500px">
+  <option value="0" title="уровень 0">0 — уровень загрузки 0</option>
+  <option value="1" title="уровень 1">1 — уровень загрузки 1</option>
+  <option value="2" title="уровень 2">2 — уровень загрузки 2</option>
+  <option value="3" title="уровень 3">3 — уровень загрузки 3</option>
+ </select>
+ <p class="help-block">В конфиге модели у этого параметра нет текстовых подписей (только номера
+ уровней) — расшифровку, что именно означает каждый уровень, взять негде, кроме приложения LG
+ ThinQ для этой модели.</p>
+</div>
+
+<p><b>Reserve_Time_H</b> (отложенный старт, часы): диапазон <code>3..19</code>, <b>Reserve_Time_M</b>
+(минуты): диапазон <code>0..59</code> — это не список значений, а числовой диапазон
+(<code>type:"Range"</code> в конфиге), ставится напрямую числом.</p>
+
+<p><b>Option1</b> и <b>Option2</b> — не одно значение, а независимые биты-флаги, которые
+складываются (например нужны сразу Steam + PreWash — передаётся сумма их значений). Какой бит за
+что отвечает (для этой модели):</p>
+<table class="table table-striped" style="max-width:600px">
+ <tr><th>Параметр</th><th>Бит</th><th>Значение бита (2^bit)</th><th>Флаг</th></tr>
+ <tr><td rowspan="8"><code>Option1</code></td><td>0</td><td>1</td><td>TurboWash — турбостирка</td></tr>
+ <tr><td>1</td><td>2</td><td>CreaseCare — защита от сминания</td></tr>
+ <tr><td>2</td><td>4</td><td>SteamSoftener — пар + кондиционер</td></tr>
+ <tr><td>3</td><td>8</td><td>EcoHybrid — эко-режим</td></tr>
+ <tr><td>4</td><td>16</td><td>MedicRinse — антиаллергенное полоскание</td></tr>
+ <tr><td>5</td><td>32</td><td>RinseSpin — доп. полоскание+отжим</td></tr>
+ <tr><td>6</td><td>64</td><td>PreWash — предварительная стирка</td></tr>
+ <tr><td>7</td><td>128</td><td>Steam — паровая обработка</td></tr>
+ <tr><td rowspan="4"><code>Option2</code></td><td>0</td><td>1</td><td>InitialBit — служебный, не менять</td></tr>
+ <tr><td>1</td><td>2</td><td>RemoteStart — разрешение на удалённый старт (обычно должен быть включён)</td></tr>
+ <tr><td>6</td><td>64</td><td>DoorLock — блокировка дверцы (статус, см. ниже)</td></tr>
+ <tr><td>7</td><td>128</td><td>ChildLock — защита от детей (<b>только статус для чтения, не управляется удалённо</b> — см. вкладку "Описание работы" выше про <code>start_wash</code>)</td></tr>
+</table>
+<p class="help-block">Пример: обычный старт без доп. опций, который и так шлёт код модуля —
+<code>Option2 = 3</code> (биты 0 и 1: InitialBit + RemoteStart, без DoorLock/ChildLock).</p>
+
+<p>Самый быстрый способ увидеть корректные значения параметров именно для своего курса — запустить
 обычный (не кастомный) курс руками из приложения LG ThinQ, пока работает штатный опрос
 (<code>scripts/cycle_LGsmartthinq.php</code>), и посмотреть, какие значения он запишет на вкладке
 &laquo;<#LANG_DATA#>&raquo; — это и есть рабочий набор параметров, который можно взять за основу.</p>

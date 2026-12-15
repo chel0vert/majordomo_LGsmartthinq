@@ -922,10 +922,11 @@ class LGAPI
 
     function gen_custom_course($device, $params)
     { # course = 3 is 'My programm'
-        $data = $this->pack_course($device, $params);
+        $values = $this->build_course_params($device, $device->Course, $params);
+        $data = $this->pack_course($device, $values ?? $params);
         if ($data) {
             $xml = new SimpleXMLElement('<COURSE/>');
-            $xml->addChild('DATA', $this->pack_course($device, $params));
+            $xml->addChild('DATA', $data);
             $xml->addChild('ID', $device->Course);
             $NAME = $xml->addChild('NAME', '');
             $NAME->addChild('EN', 'My programm');
@@ -1119,38 +1120,69 @@ class LGAPI
 
     function make_start_programm($device, $course, $params)
     { #course=program
+        $values = $this->build_course_params($device, $course, $params);
+        if ($values === Null) {
+            debmes("make_programm: No course = $course", 'lgsmarthinq');
+            return Null;
+        }
+        return $this->pack_course($device, $values);
+    }
+
+    /**
+     * Значения для всех плейсхолдеров {{...}} шаблона ControlWifi->action->OperationStart->data.
+     * Источники для слота, по приоритету: явный $params -> default из Course/SmartCourse->function -> 0.
+     * Course/SmartCourse: по id курса. Обычный курс: Course=id, SmartCourse=0.
+     * Умный курс: Course=поле "Course" записи SmartCourse (базовый курс), SmartCourse=id.
+     * Option1/Option2 (type Bit): если явно не заданы, собираются из флагов по Value->OptionN->option.
+     */
+    function build_course_params($device, $course, $params = Null)
+    {
         $config = $this->get_device_configuration($device);
-        $template = $config->ControlWifi->action->OperationStart->data;
-        #debmes("make_programm: template = $template", 'lgsmarthinq');
-        #debmes("make_programm: config", 'lgsmarthinq');
-        #debmes($config, 'lgsmarthinq');
-        $course_config = $config->Course->$course;
-        if (!$course_config) {
-            $course_config = $config->SmartCourse->$course;
+        $template = $config->ControlWifi->action->OperationStart->data ?? '';
+        preg_match_all('/\{\{(\w+)\}\}/', $template, $matches);
+        $slots = array_unique($matches[1]);
+
+        $entry = $config->Course->$course ?? Null;
+        $is_smart = false;
+        if (!$entry) {
+            $entry = $config->SmartCourse->$course ?? Null;
+            $is_smart = (bool)$entry;
+        }
+        if (!$entry || !$slots) {
+            return Null;
         }
 
-        if ($course_config) {
-            if (isset($params)) {
-                $result = $this->pack_course($device, $params);
-            } else {
-                $course_name = $course_config->name;
-                #debmes("make_programm: Course name = $course_name", 'lgsmarthinq');
-                $items = $course_config->function;
-                $params = array();
-                foreach ($items as $item) {
-                    $name = $item->value;
-                    $value = $item->default;
-                    $params[$name] = $value;
-                }
-                $params['Course'] = $course;
-                $params['Option2'] = 3;
-                $result = $this->pack_course($device, $params);
-                #debmes($result, 'lgsmarthinq');
-            }
-        } else {
-            debmes("make_programm: No course = $course", 'lgsmarthinq');
+        $params = (array)$params;
+        $defaults = array();
+        foreach (($entry->function ?? array()) as $item) {
+            $defaults[$item->value] = $item->default;
         }
-        return $result;
+        # Option2: бит RemoteStart нужен для удалённого старта, InitialBit - служебный
+        $flag_defaults = array('InitialBit' => 1, 'RemoteStart' => 1);
+
+        $values = array();
+        foreach ($slots as $slot) {
+            if ($slot == 'Course') {
+                $values[$slot] = $is_smart ? ($entry->Course ?? 0) : $course;
+            } else if ($slot == 'SmartCourse') {
+                $values[$slot] = $is_smart ? $course : 0;
+            } else if (isset($params[$slot])) {
+                $values[$slot] = $params[$slot];
+            } else if (($config->Value->$slot->type ?? Null) == 'Bit') {
+                $byte = 0;
+                foreach ($config->Value->$slot->option as $bit) {
+                    $name = $bit->value;
+                    $flag = $params[$name] ?? $defaults[$name] ?? $flag_defaults[$name] ?? $bit->default ?? 0;
+                    if ($flag) {
+                        $byte |= 1 << $bit->startbit;
+                    }
+                }
+                $values[$slot] = $byte;
+            } else {
+                $values[$slot] = $defaults[$slot] ?? 0;
+            }
+        }
+        return $values;
     }
 
     function pack_course($device, $course_params = array())
