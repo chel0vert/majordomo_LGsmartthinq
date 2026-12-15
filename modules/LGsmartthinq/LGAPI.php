@@ -39,10 +39,10 @@ class LGAPI
 
     function __construct($country, $language, $redirected_url=Null)
     {
-        $this->country = $country;        #[require]
-        $this->language = $language;       #[require]
+        $this->country = $country;        # require
+        $this->language = $language;       # require
         if ($redirected_url) {
-            $this->redirected_url = $redirected_url; #[require]
+            $this->redirected_url = $redirected_url; # require
             $this->parse_redirected_url($redirected_url);
             $this->login();
         }
@@ -102,9 +102,9 @@ class LGAPI
             if (!$data_root) {
                 $data_root = $this->DATA_ROOT;
             }
-            $code = $result->resultCode;
+            $code = $result->resultCode ?? Null;
             if (!$code){
-                $code = $result->$data_root->returnCd;
+                $code = $result->$data_root->returnCd ?? Null;
             }
             #echo $code;
             if ($code == "0102" || $code == "9003" ) {
@@ -174,7 +174,7 @@ class LGAPI
             #debmes($url, 'lgsmarthinq');
             #debmes($result, 'lgsmarthinq');
             $data_root = $this->DATA_ROOT;
-            $code = $result->resultCode;
+            $code = $result->resultCode ?? Null;
             if ($code == "0102" || $code == "9003") {
                 if ($code == '9003') {
                     debmes("Session creation failure", 'lgsmarthinq');
@@ -654,8 +654,8 @@ class LGAPI
     function signature($url, $date){
         $message = $url."\n".$date;
         $secret = $this->OAUTH_SECRET_KEY;
-        $secret_bytes = utf8_encode($secret);
-        $message_bytes = utf8_encode($message);
+        $secret_bytes = $secret;
+        $message_bytes = $message;
         $result = hash_hmac('sha1', $message_bytes, $secret_bytes, true);
         $result = base64_encode($result);
         debmes($result, 'lgsmarthinq');
@@ -704,8 +704,9 @@ class LGAPI
         );
         $result = $this->lgedm_post($url, $data, Null, 'lgedmRoot');
         debmes($result, 'lgsmarthinq');
-        $this->workId[$device_id] = $result->workId;
-        return $result->workId;
+        $work_id = $result->workId ?? Null;
+        $this->workId[$device_id] = $work_id;
+        return $work_id;
     }
 
     function get_device_work_id($device_id)
@@ -730,9 +731,9 @@ class LGAPI
             ),
         );
         $response = $this->lgedm_post($url, $data,Null, 'lgedmRoot');
-        $code = $response->returnCd;
+        $code = $response->returnCd ?? Null;
         $result = Null;
-        if ($code == '0000' && $response->workList) {
+        if ($code == '0000' && !empty($response->workList)) {
             $result = $response->workList;
         }
         return $result;
@@ -775,7 +776,7 @@ class LGAPI
         $response = $this->lgedm_post($url, $data, Null, 'lgedmRoot');
         //print_r($response);
         //echo "\n";
-        $code = $response->returnCd;
+        $code = $response->returnCd ?? Null;
         $result = Null;
         if ($code == '0000') {
             $result = $response;
@@ -783,7 +784,7 @@ class LGAPI
         return $result;
     }
 
-    function send_command($device, $category = Null, $command='Get', $value, $params)
+    function send_command($device, $category = Null, $command = 'Get', $value = Null, $params = Null)
     {
         # params can be:
         # $category     $command        $value              $data
@@ -813,7 +814,7 @@ class LGAPI
         $response = $this->lgedm_post($url, $data, Null, 'lgedmRoot');
         #print_r($response);
         #echo "\n";
-        $code = $response->returnCd;
+        $code = $response->returnCd ?? Null;
         $result = Null;
         if ($code == '0000') {
             $result = $response;
@@ -847,7 +848,7 @@ class LGAPI
         );
 
         $response = $this->lgedm_post($url, $data, Null, 'lgedmRoot');
-        $code = $response->returnCd;
+        $code = $response->returnCd ?? Null;
         $result = Null;
         if ($code == '0000') {
             $result = $response;
@@ -884,7 +885,7 @@ class LGAPI
 
         #debmes($data, 'lgsmarthinq');
         $response = $this->lgedm_post($url, $data, Null, 'lgedmRoot');
-        $code = $response->returnCd;
+        $code = $response->returnCd ?? Null;
         $result = Null;
         if ($code == '0000') {
             $result = $response;
