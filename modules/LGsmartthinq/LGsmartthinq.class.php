@@ -351,8 +351,15 @@ class LGsmartthinq extends module
             debmes("start_wash: no program (course) specified for device_id='$device_id'", 'lgsmarthinq');
             return Null;
         }
+        # ChildLock - физическая защита от детей на панели машинки (бит Option2 из Monitoring.protocol),
+        # удалённой команды снять её нет - это читаемый статус, а не управляемая настройка (см. LGAPI_configuration_<deviceType>.json)
+        if ($this->get_device_property($device_id, 'ChildLock') == '@CP_ON_EN_W') {
+            debmes("start_wash: device_id='$device_id' - включена защита от детей на панели, Start не отправляется. Снимите блокировку руками на самой машинке", 'lgsmarthinq');
+            return Null;
+        }
         $device->Course = $course;
         $device->Programm = $course; #FIXME надо придумать как передавать программу стирки
+        $this->api->start_command($device, 'Control', 'Operation', 'WakeUp', Null); # будим машинку перед стартом программы
         if ($params) {
             $this->api->update_course_command($device, $params);
         }
@@ -424,12 +431,12 @@ class LGsmartthinq extends module
     function getDeviceByID($device_id)
     {
         $fields = array(
-            deviceId => Null,
-            modelJsonUrl => Null,
-            deviceType => Null,
-            langPackModelUri => Null,
-            langPackProductTypeUri => Null,
-            Course => Null,
+            'deviceId' => Null,
+            'modelJsonUrl' => Null,
+            'deviceType' => Null,
+            'langPackModelUri' => Null,
+            'langPackProductTypeUri' => Null,
+            'Course' => Null,
         );
         $device = new stdClass;
         foreach ($fields as $property => $value) {
