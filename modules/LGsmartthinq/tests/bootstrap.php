@@ -4,7 +4,8 @@
 error_reporting(E_ALL);
 ini_set('display_errors', '1');
 
-define('ROOT_DIR', dirname(__DIR__));
+define('MODULE_DIR', dirname(__DIR__));   # modules/LGsmartthinq
+define('ROOT_DIR', dirname(__DIR__, 3));   # корень репозитория (он же корень Majordomo)
 define('DIR_MODULES', ROOT_DIR . '/modules');
 
 $GLOBALS['TEST_LOG'] = array();      # debmes
@@ -192,7 +193,7 @@ class TestAPI extends LGAPI
     public $pauses = array();
     public $http = array();       # url => строка для http_get
     public $http_calls = array();
-    public $config_file = 'docs/LGAPI_configuration_201.json';
+    public $config_file = 'modules/LGsmartthinq/docs/LGAPI_configuration_201.json';
     public $real_config = false;  # true - использовать настоящий get_device_configuration (кеш на диске)
 
     function pause($seconds)
