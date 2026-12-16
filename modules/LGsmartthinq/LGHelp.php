@@ -16,6 +16,8 @@ class LGHelp
         'PowerOff' => 'power_off_device',
     );
 
+    const TOKEN = '@@DEVICE_ID@@'; # на его место при выдаче подставляется id устройства (HTML собирается один раз на тип)
+    public static $builds = 0;     # сколько раз HTML реально собирался (для тестов и отладки)
     private static $ru = null;     # встроенный русский словарь (LGHelp_ru.json)
     private static $pack = array(); # сохранённый модулем языковой пакет LG: ключ => текст
     private static $pack_lang = '';
@@ -60,6 +62,32 @@ class LGHelp
         }, (string)$text);
     }
 
+    # Короткая подпись из данных LG: латинские двойники букв исправлены, лишняя точка в конце одиночной фразы убрана
+    # ("Пятна пота." -> "Пятна пота")
+    static function tidy_label($text)
+    {
+        $text = self::fix_homoglyphs(trim((string)$text)); # длина считается без mbstring (его может не быть)
+        if (substr_count($text, '.') === 1 && substr($text, -1) === '.' && preg_match_all('/./us', $text) <= 40) {
+            $text = rtrim($text, '.');
+        }
+        return $text;
+    }
+
+    # Описание курса (ключ *_SCRIPT_S): сохранённый пакет LG, затем официальный текст из словаря; иначе ''
+    static function script_text($key)
+    {
+        $key = (string)$key;
+        if ($key === '') {
+            return '';
+        }
+        $text = self::fix_homoglyphs(trim((string)(self::$pack[$key] ?? '')));
+        if ($text !== '') {
+            return $text;
+        }
+        $ru = self::ru();
+        return (string)($ru['keys'][$key] ?? '');
+    }
+
     # Подпись для ключа вида @WM_TITAN2_OPTION_SPIN_800_W: русский текст из сохранённого пакета LG, затем встроенный
     # русский словарь, затем любой текст пакета, затем расшифровка самого ключа ("Spin 800"). Ключ остаётся в title.
     static function label($key)
@@ -68,11 +96,14 @@ class LGHelp
         if ($key === '' || $key[0] !== '@') {
             return $key;
         }
-        $official = self::fix_homoglyphs((string)(self::$pack[$key] ?? ''));
+        $ru = self::ru();
+        if (in_array($key, (array)($ru['overrides'] ?? array()), true) && !empty($ru['keys'][$key])) {
+            return $ru['keys'][$key]; # свой текст важнее текста LG (например, статус вместо команды)
+        }
+        $official = self::tidy_label((string)(self::$pack[$key] ?? ''));
         if ($official !== '' && preg_match('/\p{Cyrillic}/u', $official)) {
             return $official;
         }
-        $ru = self::ru();
         if (isset($ru['keys'][$key]) && $ru['keys'][$key] !== '') {
             return $ru['keys'][$key];
         }
@@ -92,11 +123,14 @@ class LGHelp
     static function lg_label($key)
     {
         $key = (string)$key;
-        $official = self::fix_homoglyphs((string)(self::$pack[$key] ?? ''));
+        $ru = self::ru();
+        if (in_array($key, (array)($ru['overrides'] ?? array()), true)) {
+            return '';
+        }
+        $official = self::tidy_label((string)(self::$pack[$key] ?? ''));
         if ($official !== '' && preg_match('/\p{Cyrillic}/u', $official)) {
             return $official;
         }
-        $ru = self::ru();
         return in_array($key, (array)($ru['lg_keys'] ?? array()), true) ? (string)($ru['keys'][$key] ?? '') : '';
     }
 
@@ -133,31 +167,153 @@ class LGHelp
         return null;
     }
 
-    static function render($device_id, $type)
+    private static function valid_type($type)
     {
-        $type = (string)$type;
-        if (!preg_match('/^[A-Za-z0-9_-]+$/', $type)) {
+        return (bool)preg_match('/^[A-Za-z0-9_-]+$/', (string)$type);
+    }
+
+    # Предупреждение вместо справки: тип неизвестен или нет конфигурации модели
+    private static function alert($type)
+    {
+        if (!self::valid_type($type)) {
             return '<div class="alert alert-warning">Тип устройства (<code>deviceType</code>) ещё неизвестен: '
                 . 'он записывается на вкладке &laquo;Данные&raquo; после первого опроса устройства демоном '
                 . '<code>scripts/cycle_LGsmartthinq.php</code>.</div>';
         }
+        return '<div class="alert alert-warning">Для типа устройства <code>' . self::esc($type) . '</code> нет корректного файла '
+            . '<code>LGAPI_configuration_' . self::esc($type) . '.json</code> ни в <code>docs/</code>, ни в '
+            . '<code>modules/LGsmartthinq/</code> (во второй каталог модуль кладёт его сам после первого '
+            . 'обращения к устройству).</div>';
+    }
+
+    # Тяжёлая часть: разбор конфигурации и пакета локализации, сборка HTML. Возвращает array(body, options, smart) или null.
+    private static function build($type)
+    {
         $source = '';
         $config = self::load($type, $source);
         if ($config === null) {
-            return '<div class="alert alert-warning">Для типа устройства <code>' . self::esc($type) . '</code> нет корректного файла '
-                . '<code>LGAPI_configuration_' . self::esc($type) . '.json</code> ни в <code>docs/</code>, ни в '
-                . '<code>modules/LGsmartthinq/</code> (во второй каталог модуль кладёт его сам после первого '
-                . 'обращения к устройству).</div>';
+            return null;
         }
-        $device_id = (int)$device_id;
+        self::$builds++;
         self::load_pack($type);
-        return self::section_info($config, $type, $source)
-            . self::section_config($config)
-            . self::section_commands($config)
-            . self::section_courses($config)
-            . self::section_params($config)
-            . self::section_examples($config, $device_id)
-            . self::section_monitoring($config);
+        return array(
+            'body' => self::section_info($config, $type, $source)
+                . self::section_config($config)
+                . self::section_commands($config)
+                . self::section_courses($config)
+                . self::section_params($config)
+                . self::section_examples($config, self::TOKEN)
+                . self::section_monitoring($config),
+            'options' => self::options_html($config),
+            'smart' => !empty($config['SmartMode']),
+        );
+    }
+
+    # Без кеша (как раньше): собирается при каждом вызове
+    static function render($device_id, $type)
+    {
+        $type = (string)$type;
+        $data = self::valid_type($type) ? self::build($type) : null;
+        if ($data === null) {
+            return self::alert($type);
+        }
+        return str_replace(self::TOKEN, (string)(int)$device_id, $data['body']);
+    }
+
+    static function cache_file($type)
+    {
+        return __DIR__ . '/LGAPI_help_' . $type . '.json';
+    }
+
+    # Путь к конфигурации модели, из которой строится справка (docs/ приоритетнее), или null
+    static function config_path($type)
+    {
+        foreach (array(dirname(dirname(__DIR__)) . '/docs/LGAPI_configuration_' . $type . '.json',
+                     __DIR__ . '/LGAPI_configuration_' . $type . '.json') as $file) {
+            if (is_readable($file)) {
+                return $file;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Готовая справка для типа устройства из файла-кеша LGAPI_help_<тип>.json: при выдаче читается только он, конфигурация
+     * и пакет локализации не разбираются. Кеш пересобирается, если какой-то из исходников (конфигурация, пакет
+     * локализации, словарь, этот файл) новее него. null - нет конфигурации для этого типа.
+     */
+    static function cached($type)
+    {
+        $type = (string)$type;
+        if (!self::valid_type($type) || ($config_path = self::config_path($type)) === null) {
+            return null;
+        }
+        $file = self::cache_file($type);
+        $newest = 0;
+        foreach (array($config_path, __DIR__ . '/LGAPI_localization_' . $type . '.json', __DIR__ . '/LGHelp_ru.json', __FILE__) as $source) {
+            clearstatcache(true, $source);
+            if (is_readable($source)) {
+                $newest = max($newest, filemtime($source));
+            }
+        }
+        clearstatcache(true, $file);
+        if (is_readable($file) && filemtime($file) >= $newest) {
+            $data = json_decode(file_get_contents($file), true);
+            if (is_array($data) && isset($data['body'], $data['options'], $data['smart'])) {
+                return $data;
+            }
+        }
+        $data = self::build($type);
+        if ($data !== null) {
+            $tmp = $file . '.tmp' . getmypid();
+            if (file_put_contents($tmp, json_encode($data, JSON_UNESCAPED_UNICODE)) !== false) {
+                rename($tmp, $file);
+            }
+            @unlink($tmp);
+        }
+        return $data;
+    }
+
+    # Для демона опроса: заранее собрать кеш справки (на Raspberry сборка тяжёлая, на странице её быть не должно)
+    static function ensure_cache($type)
+    {
+        return self::cached($type) !== null;
+    }
+
+    static function render_cached($device_id, $type)
+    {
+        $data = self::cached($type);
+        return $data === null ? self::alert((string)$type) : str_replace(self::TOKEN, (string)(int)$device_id, $data['body']);
+    }
+
+    /**
+     * Вся вкладка "Описание работы" готовой строкой, без шаблонизатора Majordomo: заголовок, вкладки карточки и
+     * справка. Общая часть берётся из templates/LGsmartthinq/lgsmarthinq_devices_help.html простой подстановкой.
+     * null - шаблон не найден (тогда вкладку покажет обычный путь через шаблонизатор).
+     */
+    static function page($device_id, $title, $type, $data_source = 'lgsmarthinq_devices')
+    {
+        $device_id = (int)$device_id;
+        $template = @file_get_contents(dirname(dirname(__DIR__)) . '/templates/LGsmartthinq/lgsmarthinq_devices_help.html');
+        if ($template === false) {
+            return null;
+        }
+        $lang = function ($name, $default) {
+            return defined($name) ? constant($name) : $default;
+        };
+        $data = self::cached($type);
+        $body = $data === null ? self::alert((string)$type) : str_replace(self::TOKEN, (string)$device_id, $data['body']);
+        $general = self::esc($lang('LANG_GENERAL', 'Общие'));
+        $intro = str_replace(
+            array('<#ID#>', '<#LANG_DATA#>', '<#LANG_GENERAL#>', '[#HELP_HTML#]'),
+            array((string)$device_id, self::esc($lang('LANG_DATA', 'Данные')), $general, $body),
+            $template
+        );
+        $href = '?data_source=' . rawurlencode($data_source) . '&view_mode=edit_lgsmarthinq_devices&id=' . $device_id . '&tab=';
+        $nav = '<ul class="nav nav-tabs"><li><a href="' . self::esc($href) . '">' . $general . '</a></li>'
+            . '<li><a href="' . self::esc($href) . 'data">' . self::esc($lang('LANG_DATA', 'Данные')) . '</a></li>'
+            . '<li class="active"><a href="' . self::esc($href) . 'help">Описание работы</a></li></ul>';
+        return ((string)$title !== '' ? '<h4>' . self::esc($title) . '</h4>' : '') . $nav . '&nbsp;<br/>' . $intro;
     }
 
     # действие ControlWifi.action => режим из SmartMode, который его запускает (start_smart_mode)
@@ -289,7 +445,7 @@ class LGHelp
                 $defaults[] = ($f['value'] ?? '?') . '=' . ($f['default'] ?? '');
             }
             $hint = (string)($course['name'] ?? '');
-            $script = (string)(self::$pack[$course['script'] ?? ''] ?? '');
+            $script = self::script_text($course['script'] ?? '');
             if ($script !== '') {
                 $hint .= ' — ' . $script;
             }
@@ -332,20 +488,19 @@ class LGHelp
 
     static function has_smart_mode($type)
     {
-        $source = '';
-        $config = preg_match('/^[A-Za-z0-9_-]+$/', (string)$type) ? self::load((string)$type, $source) : null;
-        return !empty($config['SmartMode']);
+        $data = self::cached($type);
+        return $data !== null && $data['smart'];
     }
 
     # <optgroup>/<option> для выбора курса в карточке устройства; по умолчанию выбран Config.defaultCourseId
     static function course_options($type)
     {
-        $type = (string)$type;
-        $source = '';
-        if (!preg_match('/^[A-Za-z0-9_-]+$/', $type) || ($config = self::load($type, $source)) === null) {
-            return '';
-        }
-        self::load_pack($type);
+        $data = self::cached($type);
+        return $data === null ? '' : $data['options'];
+    }
+
+    private static function options_html($config)
+    {
         $html = '';
         if (!empty($config['Course']) && is_array($config['Course'])) {
             $html .= '<optgroup label="Курсы">';

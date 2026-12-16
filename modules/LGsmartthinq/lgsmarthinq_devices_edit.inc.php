@@ -39,11 +39,13 @@ if ($rec['ID']) {
         require_once(__DIR__ . '/LGHelp.php');
         $device_type = $this->get_device_property($rec['ID'], 'deviceType');
         $out['COURSE_OPTIONS'] = LGHelp::course_options($device_type);
-        $out['HAS_SMART_MODE'] = LGHelp::has_smart_mode($device_type) ? 1 : 0;
+        if (LGHelp::has_smart_mode($device_type)) {
+            $out['HAS_SMART_MODE'] = 1; # только когда есть: 0 шаблонизатор Majordomo на PHP 8 считает заданным
+        }
     }
 }
 
-if ($this->mode == 'update') {
+if ($this->mode == 'update' && !$wash_action) { # кнопки управления (wash_action) отправляют ту же форму, но запись не сохраняют
     $ok = 1;
     // step: default
     if ($this->tab == '') {
@@ -63,7 +65,7 @@ if ($this->mode == 'update') {
         global $updated_date;
         global $updated_minutes;
         global $updated_hours;
-        $rec['UPDATED'] = toDBDate($updated_date) . " $updated_hours:$updated_minutes:00";
+        $rec['UPDATED'] = $updated_date ? toDBDate($updated_date) . " $updated_hours:$updated_minutes:00" : date('Y-m-d H:i:s');
     }
     // step: data
     if ($this->tab == 'data') {
@@ -83,12 +85,14 @@ if ($this->mode == 'update') {
 }
 // step: default
 if ($this->tab == '') {
-    if ($rec['UPDATED'] != '') {
+    $updated_hours = $updated_hours ?? null; # заданы только при сохранении формы
+    $updated_minutes = $updated_minutes ?? null;
+    if (!empty($rec['UPDATED'])) {
         $tmp = explode(' ', $rec['UPDATED']);
         $out['UPDATED_DATE'] = fromDBDate($tmp[0]);
-        $tmp2 = explode(':', $tmp[1]);
+        $tmp2 = explode(':', $tmp[1] ?? '');
         $updated_hours = $tmp2[0];
-        $updated_minutes = $tmp2[1];
+        $updated_minutes = $tmp2[1] ?? null;
     }
     for ($i = 0; $i < 60; $i++) {
         $title = $i;
@@ -156,12 +160,12 @@ if ($this->tab == 'data') {
 }
 if ($this->tab == 'help' && $rec['ID']) {
     require_once(__DIR__ . '/LGHelp.php');
-    $out['HELP_HTML'] = LGHelp::render($rec['ID'], $this->get_device_property($rec['ID'], 'deviceType'));
+    $out['HELP_HTML'] = LGHelp::render_cached($rec['ID'], $this->get_device_property($rec['ID'], 'deviceType'));
 }
 if (is_array($rec)) {
     foreach ($rec as $k => $v) {
         if (!is_array($v)) {
-            $rec[$k] = htmlspecialchars($v);
+            $rec[$k] = htmlspecialchars((string)$v);
         }
     }
 }

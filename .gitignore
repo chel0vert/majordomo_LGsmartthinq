@@ -6,3 +6,5 @@ modules/LGsmartthinq/*.tmp*
 docs/*.tar.gz
 docs/*.zip
 modules/LGsmartthinq/LGAPI_probe_*.json
+modules/LGsmartthinq/LGAPI_gateway_*.json
+modules/LGsmartthinq/LGAPI_help_*.json

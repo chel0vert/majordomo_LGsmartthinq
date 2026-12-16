@@ -29,6 +29,8 @@ class LGAPI
     private $api_root = Null;
     private $api_devices_root = Null;
     private $localization_tried = array();
+    private $debug = false;
+    private $gateway_failed_at = 0;
     private $oauth_root; # теоретически может отличаться в зависимости от региона
     private $country = 'RU';
     private $language = 'ru-RU';
@@ -67,6 +69,46 @@ class LGAPI
         }
     }
 
+    /**
+     * Единственное место, откуда модуль пишет в лог (debmes) и в консоль. Без режима отладки
+     * (set_debug(true), настройка модуля "Режим отладки") не выводится ничего. В консоль - только при запуске
+     * из CLI (демон опроса), чтобы не портить страницы админки.
+     */
+    function set_debug($enabled)
+    {
+        $this->debug = (bool)$enabled;
+    }
+
+    function is_debug()
+    {
+        return $this->debug;
+    }
+
+    function log($message, $console = false)
+    {
+        if (!$this->debug) {
+            return;
+        }
+        debmes($message, 'lgsmarthinq');
+        if ($console && PHP_SAPI === 'cli') {
+            echo $message . "\n";
+        }
+    }
+
+    # Одна строка на запрос к API с кодом, отличным от 0000: метод, конечная точка, команда и код ответа. Заголовки (в них токен), тела запросов
+    # и полные ответы не пишутся.
+    private function log_request($method, $url, $data, $code, $try)
+    {
+        if (!$this->debug || (string)$code === '0000') { # успешные ответы (0000) не пишем
+            return;
+        }
+        $what = basename((string)parse_url($url, PHP_URL_PATH));
+        if (is_array($data) && isset($data['cmd'])) {
+            $what .= ' ' . $data['cmd'] . '/' . ($data['cmdOpt'] ?? '') . '/' . ($data['value'] ?? '');
+        }
+        $this->log("$method $what -> " . ($code === Null ? 'нет кода ответа' : $code) . ($try > 1 ? " (попытка $try)" : ''));
+    }
+
     function parse_redirected_url($redirected_url){
         $query = parse_url($redirected_url, PHP_URL_QUERY);
         $key_value = explode ("&", $query);
@@ -84,31 +126,15 @@ class LGAPI
 
     function lgedm_post($url = '', $data = array(), $add_headers = Null, $data_root = Null)
     {
-
         $success = false;
         $try = 1;
         $result = Null;
 
         $json_request = $this->generate_json_request($data, $data_root);
-        //debmes($json_request);
         do {
-
             $headers = $this->headers($add_headers);
-
-            debmes($url, 'lgsmarthinq');
-            debmes($headers, 'lgsmarthinq');
-            debmes($json_request, 'lgsmarthinq');
-            #echo "\n";
             $response = $this->http_request('POST', $url, $headers, $json_request);
-            #print_r($headers);
-            #echo "\n";
-            #print_r($url);
-            #echo "\n";
-            #print_r($response);
-            #echo "\n";
             $result = json_decode($response);
-            #debmes($url, 'lgsmarthinq');
-            debmes($result, 'lgsmarthinq');
             if (!$data_root) {
                 $data_root = $this->DATA_ROOT;
             }
@@ -116,17 +142,9 @@ class LGAPI
             if (!$code){
                 $code = $result->$data_root->returnCd ?? Null;
             }
-            #echo $code;
+            $this->log_request('POST', $url, $data, $code, $try);
             if ($code == "0102" || $code == "9003" ) {
-                if ($code == '9003') {
-                    debmes("Session creation failure", 'lgsmarthinq');
-                } else {
-                    debmes($json_request, 'lgsmarthinq');
-                    debmes($response, 'lgsmarthinq');
-                    debmes($result->$data_root->returnMsg, 'lgsmarthinq');
-                }
                 $this->update_access_token();
-                #$this->login();
                 $this->set_api_error($response);
             } else if ($code == '0000') {
                 $success = true;
@@ -135,7 +153,6 @@ class LGAPI
                 $this->last_error_message = Null;
             } else if ($code == '0106') {
                 $success = true;
-                debmes('Is not connected','lgsmarthinq');
                 $this->set_api_error(Null); # unset error
                 $this->last_error_code = $code;
                 $this->last_error_message = $this->return_code_message($code);
@@ -143,15 +160,10 @@ class LGAPI
                 $this->set_api_error($response);
                 $this->last_error_code = $code;
                 $this->last_error_message = $this->return_code_message($code);
-                debmes("url: $url", 'lgsmarthinq');
-                debmes("Error response: $response", 'lgsmarthinq');
+                $this->log("LG API ошибка $code (" . $this->last_error_message . "): " . substr((string)$response, 0, 300));
                 if (in_array($code, $this->NON_RETRYABLE_RETURN_CODES)) {
-                    debmes("LG API вернул код '$code' (".$this->last_error_message."), повторять запрос бессмысленно - прекращаю попытки", 'lgsmarthinq');
                     break;
                 }
-                debmes("Do request againg. Try: $try", 'lgsmarthinq');
-                #echo $response;
-                #echo "\n";
             }
             $try = $try + 1;
         } while (!$success && $try <= 10);
@@ -160,7 +172,6 @@ class LGAPI
 
     function lgedm_get($url = '', $data = array(), $add_headers = Null, $max_tries = 10)
     {
-
         $success = false;
         $try = 1;
         $result = Null;
@@ -168,32 +179,13 @@ class LGAPI
         $json_request = $this->generate_json_request($data);
 
         do {
-
             $headers = $this->headers($add_headers);
-
-            #debmes($headers, 'lgsmarthinq');
-            #debmes($url, 'lgsmarthinq');
-            #debmes($json_request, 'lgsmarthinq');
             $response = $this->http_request('GET', $url, $headers, $json_request);
-            #print_r($headers);
-            #echo "\n";
-            #print_r($url);
-            #echo "\n";
-            #print_r($response);
-            #echo "\n";
             $result = json_decode($response);
-            #debmes($url, 'lgsmarthinq');
-            #debmes($result, 'lgsmarthinq');
             $data_root = $this->DATA_ROOT;
             $code = $result->resultCode ?? Null;
+            $this->log_request('GET', $url, $data, $code, $try);
             if ($code == "0102" || $code == "9003") {
-                if ($code == '9003') {
-                    debmes("Session creation failure", 'lgsmarthinq');
-                } else {
-                    debmes($json_request, 'lgsmarthinq');
-                    debmes($response, 'lgsmarthinq');
-                    debmes($result->$data_root->returnMsg, 'lgsmarthinq');
-                }
                 $this->update_access_token();
                 $this->login();
                 $this->set_api_error($response);
@@ -206,15 +198,10 @@ class LGAPI
                 $this->set_api_error($response);
                 $this->last_error_code = $code;
                 $this->last_error_message = $this->return_code_message($code);
-                debmes("url: $url", 'lgsmarthinq');
-                debmes("Error response: $response", 'lgsmarthinq');
+                $this->log("LG API ошибка $code (" . $this->last_error_message . "): " . substr((string)$response, 0, 300));
                 if (in_array($code, $this->NON_RETRYABLE_RETURN_CODES)) {
-                    debmes("LG API вернул код '$code' (".$this->last_error_message."), повторять запрос бессмысленно - прекращаю попытки", 'lgsmarthinq');
                     break;
                 }
-                debmes("Do request againg. Try: $try", 'lgsmarthinq');
-                #echo $response;
-                #echo "\n";
             }
             $try = $try + 1;
         } while (!$success && $try <= $max_tries);
@@ -243,12 +230,10 @@ class LGAPI
             array_push($result, $headers);
         }
         if (isset($this->access_token)) {
-            #debmes($this->access_token, 'lgsmarthinq');
             array_push($result, 'x-emp-token: ' . $this->access_token);
         }
 
         if (isset($this->user_number)) {
-            #debmes($this->session_id, 'lgsmarthinq');
             array_push($result, 'x-user-no: ' . $this->user_number);
         }
         return $result;
@@ -262,8 +247,7 @@ class LGAPI
             $access_token = $this->get_new_access_token($refresh_token);
             $this->set_access_token($access_token);
         } else {
-            debmes('No refresh token', 'lgsmarthinq');
-            echo "No refresh token\n";
+            $this->log('Нет refresh-токена, обновить access-токен нельзя', true);
         }
         return $this->get_access_token();
     }
@@ -281,16 +265,52 @@ class LGAPI
 
     function gateway_info()
     {
-        return $this->lgedm_get($this->GATEWAY_URL, array('x-country-code' => $this->country, 'x-language-code' => $this->language));
+        return $this->lgedm_get($this->GATEWAY_URL, array('x-country-code' => $this->country, 'x-language-code' => $this->language), Null, 2);
+    }
+
+    # Адреса сервисов LG (шлюз) почти не меняются: хранятся в файле на сутки отдельно для страны и языка и общие для демона
+    # и страниц админки. Раньше запрос к шлюзу уходил перед каждым обращением к API и при каждом открытии страницы.
+    function gateway_cache_file()
+    {
+        return __DIR__ . '/LGAPI_gateway_' . preg_replace('/[^A-Za-z0-9_-]/', '', $this->country . '_' . $this->language) . '.json';
+    }
+
+    private function apply_gateway($info)
+    {
+        if (!is_array($info) || empty($info['thinq1Uri']) || empty($info['thinq2Uri'])) {
+            return false;
+        }
+        $this->auth_base = $info['empUri'] ?? Null;
+        $this->api_devices_root = $info['thinq1Uri'];
+        $this->api_root = $info['thinq2Uri'];
+        $this->oauth_root = $info['empOauthBaseUri'] ?? Null;
+        return true;
     }
 
     function set_gateway()
     {
+        $file = $this->gateway_cache_file();
+        clearstatcache(true, $file);
+        if (is_readable($file) && (time() - filemtime($file)) <= (24 * 60 * 60)
+            && $this->apply_gateway(json_decode(file_get_contents($file), true))) {
+            return;
+        }
+        if (time() - $this->gateway_failed_at < 60) {
+            return; # шлюз только что не ответил - не повторяем при каждом вызове API
+        }
         $response = $this->gateway_info();
-        $this->auth_base = $response->empUri ?? Null;
-        $this->api_devices_root = $response->thinq1Uri ?? Null;
-        $this->api_root = $response->thinq2Uri ?? Null;
-        $this->oauth_root = $response->uris->empOauthBaseUri ?? Null;
+        $info = array(
+            'empUri' => $response->empUri ?? Null,
+            'thinq1Uri' => $response->thinq1Uri ?? Null,
+            'thinq2Uri' => $response->thinq2Uri ?? Null,
+            'empOauthBaseUri' => $response->uris->empOauthBaseUri ?? Null,
+        );
+        if ($this->apply_gateway($info)) {
+            $this->write_file_atomic($file, json_encode($info));
+        } else {
+            $this->gateway_failed_at = time();
+            $this->log("Не удалось получить адреса сервисов LG (шлюз)");
+        }
     }
 
     function check_gateway()
@@ -298,7 +318,7 @@ class LGAPI
         if (
             !isset($this->auth_base)
             || !isset($this->api_root)
-            || !isset($this->oauth2_backend_url)
+            || !isset($this->api_devices_root)
             || !isset($this->oauth_root)
         ) {
             $this->set_gateway();
@@ -443,21 +463,10 @@ class LGAPI
             'Accept: application/json',
         );
 
-        $ch = curl_init($url);
-        curl_setopt($ch, CURLOPT_PROTOCOLS, CURLPROTO_HTTPS);
-        curl_setopt($ch, CURLOPT_CUSTOMREQUEST, 'POST');
-        curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
-        curl_setopt($ch, CURLOPT_POSTFIELDS, $query);
-        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-        curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
-        curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, false);
-        $response = curl_exec($ch);
-        curl_close($ch);
+        $response = $this->http_request('POST', $url, $headers, $query);
         $json = json_decode($response);
-        if (!$json->access_token || !$json->refresh_token) {
-            $message = "Can not get new access token. Please add new redirected url\n$response";
-            debmes($message, 'lgsmarthinq');
-            echo "$message\n";
+        if (!($json->access_token ?? Null) || !($json->refresh_token ?? Null)) {
+            $this->log("Не удалось получить токены по redirected url, нужен новый: " . substr((string)$response, 0, 300), true);
         } else {
             $this->set_api_property('access_token', $json->access_token);
             $this->set_api_property('refresh_token', $json->refresh_token);
@@ -468,8 +477,7 @@ class LGAPI
     function get_new_access_token($refresh_token = Null)
     {
         if (!$refresh_token) {
-            debmes('Can not get access token: No refresh token', 'lgsmarthinq');
-            echo "Can not get access token: No refresh token\n";
+            $this->log('Нет refresh-токена, access-токен не обновить', true);
             return Null;
         }
 
@@ -491,36 +499,22 @@ class LGAPI
             'lgemp-x-date: ' . $date,
             'Accept: application/json',
         );
-        $ch = curl_init($url);
-        curl_setopt($ch, CURLOPT_PROTOCOLS, CURLPROTO_HTTPS);
-        curl_setopt($ch, CURLOPT_CUSTOMREQUEST, 'POST');
-        curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
-        curl_setopt($ch, CURLOPT_POSTFIELDS, $query);
-        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-        curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
-        curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, false);
-        $response = curl_exec($ch);
-        curl_close($ch);
+        $response = $this->http_request('POST', $url, $headers, $query);
         $json = json_decode($response);
-        if ($json->error) {
-            debmes("Can not get access token: \n" .
-                "headers:\n" . print_r($headers, 1) .
-                "\nParams: \"grant_type=refresh_token&refresh_token=$refresh_token\"\n" .
-                "\nresponse:\n" . $response,
-                'lgsmarthinq');
+        if ($json->error ?? Null) {
+            # без заголовков (в них подпись) и без refresh-токена
+            $this->log("Не удалось обновить access-токен: " . substr((string)$response, 0, 300));
         }
-        $result = $json->access_token;
+        $result = $json->access_token ?? Null;
         if ( $result ) {
             $this->set_api_property('access_token', $result);
         }
-        debmes("access_token updated successfully: ".$result, 'lgsmarthinq');
         return $result;
     }
 
     function oauth2_datetime()
     {
         $result = date($this->DATE_FORMAT, time() - date("Z"));
-        #debmes("Date:".$result,'lgsmarthinq');
         return $result;
     }
 
@@ -590,7 +584,7 @@ class LGAPI
         $homes = $result->item ?? Null;
         if (!is_array($homes)) {
             $homes = Null;
-            debmes("No homes found", 'lgsmarthinq');
+            $this->log("В аккаунте LG не найдено ни одного дома");
         }
         return $homes;
     }
@@ -598,78 +592,6 @@ class LGAPI
     function get_user_number(){
         return $this->user_number;
     }
-/*
-    function get_user_number(){
-        $url = $this->oauth2_backend_url . "/users/profile";
-        debmes($url, 'lgsmarthinq');
-
-        $access_token = $this->get_access_token();
-        $headers = array(
-            #'Authorization: Bearer '.$access_token,
-            'Authorization: Bearer a5ba1fb9530b897c86d4b77704622ba0a6f724c0fedab798ce85c51a715818516293aaf9eb677bd631eed4b877aa388b',
-            'Accept: application/json',
-            #'x-lge-oauth-date: ' . $this->oauth2_datetime(),
-            'x-lge-oauth-signature: ',
-            'x-lge-oauth-date: ',
-            'X-Requested-With: com.lgeha.nuts',
-            "x-lge-appkey: LGAO221A02",
-            'X-Device-Type: M01',
-            'X-Device-Platform:	ADR',
-            'X-Application-Key: '.$this->OAUTH_CLIENT_KEY,
-            'lgemp-x-app-key: '.$this->OAUTH_CLIENT_KEY,
-            'X-Lge-Svccode: '. $this->SVC_CODE,
-            'Pragma: no-cache',
-            'Cache-Control: no-cache',
-            'Content-Type: application/x-www-form-urlencoded',
-        );
-        #$date = 'Tue, 28 Apr 2020 08:35:47 +0000';#$this->oauth2_datetime();
-        $date = $this->oauth2_datetime();
-        $signature = $this->signature($url, $date);
-        $headers = array(
-            #'x-lge-oauth-signature: +gxRvBEtIGaABnrZ32xkE11saWk=',
-            #'x-lge-oauth-date: Tue, 28 Apr 2020 08:35:47 +0000',
-            'x-lge-oauth-signature: '.$signature,
-            'x-lge-oauth-date: '. $date,
-            'Authorization: Bearer a5ba1fb9530b897c86d4b77704622ba0a6f724c0fedab798ce85c51a715818516293aaf9eb677bd631eed4b877aa388b',
-            'X-Device-Type: M01',
-            'X-Device-Platform: ADR',
-            'Content-Type: application/x-www-form-urlencoded',
-            'Accept: application/json',
-            'X-Lge-Svccode: SVC202',
-            'X-Application-Key: LGAO221A02',
-            'lgemp-x-app-key: LGAO221A02',
-            'User-Agent: Dalvik/2.1.0 (Linux; U; Android 5.1; M3s Build/LMY47I)',
-            'Host: ru.lgeapi.com',
-            'Connection: Keep-Alive',
-            'Accept-Encoding: gzip',
-            'Pragma: no-cache',
-            'Cache-Control: no-cache',
-        );
-        debmes($headers, 'lgsmarthinq');
-        $ch = curl_init($url);
-        curl_setopt($ch, CURLOPT_PROTOCOLS, CURLPROTO_HTTPS);
-        curl_setopt($ch, CURLOPT_CUSTOMREQUEST, 'GET');
-        curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
-        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-        #curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
-        #curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, false);
-        $response = curl_exec($ch);
-        #debmes($response, 'lgsmarthinq');
-        curl_close($ch);
-        $json = json_decode($response);
-        debmes($json, 'lgsmarthinq');
-        if ($json->error) {
-            debmes("Can not get access token: \n" .
-                "headers:\n" . print_r($headers, 1) .
-                "\nParams: \"grant_type=refresh_token&refresh_token=$refresh_token\"\n" .
-                "\nresponse:\n" . $response,
-                'lgsmarthinq');
-        }
-        $result = $json->access_token;
-        debmes($result, 'lgsmarthinq');
-        debmes($result);
-    }
-*/
     function signature($url, $date){
         $message = $url."\n".$date;
         $secret = $this->OAUTH_SECRET_KEY;
@@ -677,15 +599,16 @@ class LGAPI
         $message_bytes = $message;
         $result = hash_hmac('sha1', $message_bytes, $secret_bytes, true);
         $result = base64_encode($result);
-        debmes($result, 'lgsmarthinq');
         return $result;
     }
 
 
     function set_api_property($property, $value)
     {
+        if (($property === 'country' || $property === 'language') && $this->$property !== $value) {
+            $this->auth_base = $this->api_root = $this->api_devices_root = $this->oauth_root = Null;
+        }
         $this->$property = $value;
-        #debmes("SEt api property '$property' => ".$this->$property, 'lgsmarthinq');
     }
 
     function gen_uuid()
@@ -722,7 +645,6 @@ class LGAPI
             'workId' => $this->gen_uuid(),
         );
         $result = $this->lgedm_post($url, $data, Null, 'lgedmRoot');
-        debmes($result, 'lgsmarthinq');
         $work_id = $result->workId ?? Null;
         $this->workId[$device_id] = $work_id;
         return $work_id;
@@ -828,7 +750,6 @@ class LGAPI
             $data['data'] = $raw_data; # готовые данные (base64), например из SmartMode
         } else if (!empty($device->Programm)) {
             $send_data = $this->make_start_programm($device, $device->Programm, $params);
-            #debmes("Data: ".$send_data,'lgsmarthinq');
             $data['data'] = $send_data;
         }
 
@@ -855,7 +776,7 @@ class LGAPI
             $result = $this->send_command($device, $category, $command, $value, $params, $raw_data);
             $this->monitor_stop($device->deviceId);
         } else {
-            debmes('Can not start monitor', 'lgsmarthinq');
+            $this->log('Can not start monitor');
         }
         return $result;
     }
@@ -875,7 +796,7 @@ class LGAPI
         $command = isset($modes[$mode]->control[0]->command) ? $modes[$mode]->control[0]->command : Null;
         $action = $command ? ($config->ControlWifi->action->$command ?? Null) : Null;
         if (!$action || !isset($action->cmd, $action->cmdOpt, $action->value)) {
-            debmes("start_smart_mode: нет режима '$mode' или его действия в конфиге модели", 'lgsmarthinq');
+            $this->log("start_smart_mode: нет режима '$mode' или его действия в конфиге модели");
             return Null;
         }
         $raw_data = isset($action->data) ? $this->pack_bytes($action->data) : '';
@@ -930,12 +851,12 @@ class LGAPI
     {
         $encoded = $this->read_device_bytes($device);
         if ($encoded === Null) {
-            debmes("resume_program: нет данных мониторинга устройства deviceId='$device->deviceId'", 'lgsmarthinq');
+            $this->log("resume_program: нет данных мониторинга устройства deviceId='$device->deviceId'");
             return Null;
         }
         $state = $this->decode_data($device, $encoded);
         if (($state['State'] ?? Null) !== self::STATE_PAUSE) {
-            debmes("resume_program: устройство не на паузе (State=" . ($state['State'] ?? '?') . "), продолжение не отправляется", 'lgsmarthinq');
+            $this->log("resume_program: устройство не на паузе (State=" . ($state['State'] ?? '?') . "), продолжение не отправляется");
             return Null;
         }
         $config = $this->get_device_configuration($device);
@@ -1003,7 +924,7 @@ class LGAPI
         $entry = $config->SmartCourse->$id ?? Null;
         $values = $entry ? $this->build_course_params($device, $id, $params) : Null;
         if ($values === Null) {
-            debmes("download_smart_course: нет умного курса '$id' в конфиге модели", 'lgsmarthinq');
+            $this->log("download_smart_course: нет умного курса '$id' в конфиге модели");
             return false;
         }
         $name = (string)($entry->_comment ?? "SmartCourse $id");
@@ -1016,12 +937,12 @@ class LGAPI
         );
         $response = $this->lgedm_post($this->api_devices_root . "/washer/courseUpdate", $request, Null, 'lgedmRoot');
         if (($response->returnCd ?? Null) != '0000') {
-            debmes("download_smart_course: courseUpdate вернул " . ($response->returnCd ?? 'пустой ответ'), 'lgsmarthinq');
+            $this->log("download_smart_course: courseUpdate вернул " . ($response->returnCd ?? 'пустой ответ'));
             return false;
         }
         $work_id = $response->workId ?? '';
         if ($work_id === '') {
-            debmes("download_smart_course: в ответе нет workId, жду 5 с без проверки", 'lgsmarthinq');
+            $this->log("download_smart_course: в ответе нет workId, жду 5 с без проверки");
             $this->pause(5);
             return true;
         }
@@ -1040,12 +961,12 @@ class LGAPI
                 return true;
             }
             if (in_array($status, array('A', 'E', 'O'), true)) {
-                debmes("wait_work: задача $work_id завершилась со статусом $status", 'lgsmarthinq');
+                $this->log("wait_work: задача $work_id завершилась со статусом $status");
                 return false;
             }
             $this->pause(1);
         }
-        debmes("wait_work: задача $work_id не завершилась за $timeout с", 'lgsmarthinq');
+        $this->log("wait_work: задача $work_id не завершилась за $timeout с");
         return false;
     }
 
@@ -1081,7 +1002,6 @@ class LGAPI
         if ($code == '0000') {
             $result = $response;
         }
-        #debmes($response, 'lgsmarthinq');
         return $result;
     }
 
@@ -1111,14 +1031,12 @@ class LGAPI
             'selectedCd' => $device->Course,
         );
 
-        #debmes($data, 'lgsmarthinq');
         $response = $this->lgedm_post($url, $data, Null, 'lgedmRoot');
         $code = $response->returnCd ?? Null;
         $result = Null;
         if ($code == '0000') {
             $result = $response;
         }
-        #debmes($response, 'lgsmarthinq');
         return $data;
     }
 
@@ -1127,7 +1045,7 @@ class LGAPI
         $values = $this->build_course_params($device, $device->Course, $params);
         $data = $this->pack_course($device, $values ?? (array)$params);
         if (!$data) {
-            debmes('can not create custom programm', 'lgsmarthinq');
+            $this->log('can not create custom programm');
         }
         return base64_encode($this->course_xml($device->Course, $data, 'My programm', 'Custom programm'));
     }
@@ -1238,6 +1156,8 @@ class LGAPI
         curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
         curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
         curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, false);
+        curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 10); # без таймаутов недоступный сервер подвешивал страницу и демон
+        curl_setopt($ch, CURLOPT_TIMEOUT, 30);
         $response = curl_exec($ch);
         curl_close($ch);
         return $response;
@@ -1265,7 +1185,7 @@ class LGAPI
         $tmp = $filename . '.tmp' . getmypid();
         if (file_put_contents($tmp, $content) === false || !rename($tmp, $filename)) {
             @unlink($tmp);
-            debmes("не удалось записать $filename", 'lgsmarthinq');
+            $this->log("не удалось записать $filename");
             return false;
         }
         return true;
@@ -1315,7 +1235,7 @@ class LGAPI
         $product = $this->http_get_json($product_url);
         $model = $this->http_get_json($model_url);
         if (!$product && !$model) {
-            debmes("localization: не удалось скачать языковой пакет deviceType=" . $device->deviceType, 'lgsmarthinq');
+            $this->log("localization: не удалось скачать языковой пакет deviceType=" . $device->deviceType);
             return $cached;
         }
         $pack = new stdClass;
@@ -1329,7 +1249,7 @@ class LGAPI
         $result->_language = $this->language;
         if (($product_url && !$product) || ($model_url && !$model)) {
             # один из пакетов не скачался: неполный результат не кешируем на сутки
-            debmes("localization: скачан не весь языковой пакет deviceType=" . $device->deviceType . ", файл не записан", 'lgsmarthinq');
+            $this->log("localization: скачан не весь языковой пакет deviceType=" . $device->deviceType . ", файл не записан");
             return $cached ? $cached : $result;
         }
 
@@ -1386,7 +1306,7 @@ class LGAPI
     { #course=program
         $values = $this->build_course_params($device, $course, $params);
         if ($values === Null) {
-            debmes("make_programm: No course = $course", 'lgsmarthinq');
+            $this->log("make_programm: No course = $course");
             return Null;
         }
         return $this->pack_course($device, $values);
@@ -1469,7 +1389,6 @@ class LGAPI
         $result = Null;
         $template = preg_replace("/\{\{\w+\}\}/", 0, $template);
         $template = preg_replace("/^\[|\]$/", '', $template);
-        #debmes($template, 'lgsmarthinq');
         $array = preg_split("/,/", $template);
         foreach ($array as $byte_number => $byte) {
             $result = $result . pack("C*", $byte);
