@@ -60,6 +60,32 @@ class LGHelp
         }, (string)$text);
     }
 
+    # Короткая подпись из данных LG: латинские двойники букв исправлены, лишняя точка в конце одиночной фразы убрана
+    # ("Пятна пота." -> "Пятна пота")
+    static function tidy_label($text)
+    {
+        $text = self::fix_homoglyphs(trim((string)$text)); # длина считается без mbstring (его может не быть)
+        if (substr_count($text, '.') === 1 && substr($text, -1) === '.' && preg_match_all('/./us', $text) <= 40) {
+            $text = rtrim($text, '.');
+        }
+        return $text;
+    }
+
+    # Описание курса (ключ *_SCRIPT_S): сохранённый пакет LG, затем официальный текст из словаря; иначе ''
+    static function script_text($key)
+    {
+        $key = (string)$key;
+        if ($key === '') {
+            return '';
+        }
+        $text = self::fix_homoglyphs(trim((string)(self::$pack[$key] ?? '')));
+        if ($text !== '') {
+            return $text;
+        }
+        $ru = self::ru();
+        return (string)($ru['keys'][$key] ?? '');
+    }
+
     # Подпись для ключа вида @WM_TITAN2_OPTION_SPIN_800_W: русский текст из сохранённого пакета LG, затем встроенный
     # русский словарь, затем любой текст пакета, затем расшифровка самого ключа ("Spin 800"). Ключ остаётся в title.
     static function label($key)
@@ -68,11 +94,14 @@ class LGHelp
         if ($key === '' || $key[0] !== '@') {
             return $key;
         }
-        $official = self::fix_homoglyphs((string)(self::$pack[$key] ?? ''));
+        $ru = self::ru();
+        if (in_array($key, (array)($ru['overrides'] ?? array()), true) && !empty($ru['keys'][$key])) {
+            return $ru['keys'][$key]; # свой текст важнее текста LG (например, статус вместо команды)
+        }
+        $official = self::tidy_label((string)(self::$pack[$key] ?? ''));
         if ($official !== '' && preg_match('/\p{Cyrillic}/u', $official)) {
             return $official;
         }
-        $ru = self::ru();
         if (isset($ru['keys'][$key]) && $ru['keys'][$key] !== '') {
             return $ru['keys'][$key];
         }
@@ -92,11 +121,14 @@ class LGHelp
     static function lg_label($key)
     {
         $key = (string)$key;
-        $official = self::fix_homoglyphs((string)(self::$pack[$key] ?? ''));
+        $ru = self::ru();
+        if (in_array($key, (array)($ru['overrides'] ?? array()), true)) {
+            return '';
+        }
+        $official = self::tidy_label((string)(self::$pack[$key] ?? ''));
         if ($official !== '' && preg_match('/\p{Cyrillic}/u', $official)) {
             return $official;
         }
-        $ru = self::ru();
         return in_array($key, (array)($ru['lg_keys'] ?? array()), true) ? (string)($ru['keys'][$key] ?? '') : '';
     }
 
@@ -289,7 +321,7 @@ class LGHelp
                 $defaults[] = ($f['value'] ?? '?') . '=' . ($f['default'] ?? '');
             }
             $hint = (string)($course['name'] ?? '');
-            $script = (string)(self::$pack[$course['script'] ?? ''] ?? '');
+            $script = self::script_text($course['script'] ?? '');
             if ($script !== '') {
                 $hint .= ' — ' . $script;
             }

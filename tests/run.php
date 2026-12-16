@@ -345,7 +345,7 @@ test('LGHelp: подписи - словарь LG, двойники букв, п�
     same(LGHelp::fix_homoglyphs('Tиxая / Блoкиpoвкa oт дeтeй / Wash+Dry / 20℃'), 'Тихая / Блокировка от детей / Wash+Dry / 20℃', 'нормализация двойников');
     $html = LGHelp::render(7, '201');
     foreach (array('>7 — Смешанные ткани<', '>6 — Удаление пятен<', '>9 — Тихая<', '>2 — 400 об/мин<', '>75 — Шерсть<',
-        'ChildLock</code> — Блокировка от детей', '0 = Выключена', '<code>Wash</code> — Тип стирки') as $needle) {
+        'ChildLock</code> — Защита от детей', '0 = Выключена', '<code>Wash</code> — Тип стирки') as $needle) {
         check(strpos($html, $needle) !== false, "в справке нет: $needle");
     }
     check(strpos($html, '[#') === false && strpos($html, '<#') === false, 'в HTML нет тегов шаблонизатора');
@@ -358,16 +358,61 @@ test('LGHelp: подписи - словарь LG, двойники букв, п�
 
 test('LGHelp: умные курсы по категориям, список для карточки, умный режим, примеры', function () {
     $html = LGHelp::render(7, '201');
-    foreach (array('<optgroup label="Дом и семья">', '<optgroup label="Спорт и досуг">', '<optgroup label="Уход за тканями">',
+    foreach (array('<optgroup label="Дом и семья">', '<optgroup label="Спорт и досуг">', '<optgroup label="Уход за тканью">',
         'курс по умолчанию: <b>1</b>', 'Отдельных действий &laquo;пауза&raquo;', 'машинка переходит в состояние <code>PAUSE</code>', 'start_smart_mode&quot;, array(7, &#039;MODE020&#039;)', 'start_wash&quot;, array(7, 1)') as $needle) {
         check(strpos($html, $needle) !== false, "в справке нет: $needle");
     }
     $options = LGHelp::course_options('201');
     check(strpos($options, '<option value="1" selected>1 — Хлопок</option>') !== false, 'курс по умолчанию выбран');
-    check(strpos($options, '<optgroup label="Уход за тканями"><option value="74"') !== false, 'умные курсы сгруппированы');
+    check(strpos($options, '<optgroup label="Уход за тканью"><option value="74"') !== false, 'умные курсы сгруппированы');
     same(LGHelp::course_options('12345'), '', 'нет конфига - пустой список');
     same(LGHelp::has_smart_mode('201'), true, 'у 201 есть SmartMode');
     same(LGHelp::has_smart_mode('12345'), false, 'у неизвестного типа нет');
+});
+
+test('LGHelp: официальные названия LG из словаря, свой текст для статуса, описания курсов, чистка двойников и точки', function () {
+    $html = LGHelp::render(7, '201');
+    foreach (array('>6 — Удаление пятен<', '>11 — Бережная<', '>59 — Пятна пота<', '>51 — Одежда малыша<', '>54 — Купальники<',
+        '0 = Выключена', '2 = Приостановлено', '10 = Завершено', 'Программа стирки для шерстяных вещей') as $needle) {
+        check(strpos($html, $needle) !== false, "в справке нет: $needle");
+    }
+    check(strpos($html, 'Выключить питание') === false, 'команда "Выключить питание" не показывается как состояние (override)');
+    check(strpos($html, 'Пятна пота.<') === false, 'лишняя точка в конце подписи убрана');
+    same(LGHelp::tidy_label('Пятна пота.'), 'Пятна пота', 'tidy_label: точка');
+    same(LGHelp::tidy_label('Tиxая'), 'Тихая', 'tidy_label: двойники');
+    same(LGHelp::tidy_label('Стирка. Затем сушка.'), 'Стирка. Затем сушка.', 'предложения не трогаем');
+    # словарь: ни одного слова с латиницей и кириллицей вперемешку
+    $dictionary = json_decode(file_get_contents(ROOT_DIR . '/modules/LGsmartthinq/LGHelp_ru.json'), true);
+    $mixed = array();
+    foreach ($dictionary['keys'] as $key => $text) {
+        foreach (preg_split('/\s+/u', $text) as $word) {
+            if (preg_match('/[A-Za-z]/', $word) && preg_match('/\p{Cyrillic}/u', $word)) {
+                $mixed[] = "$key: $word";
+            }
+        }
+    }
+    same($mixed, array(), 'смешанные слова в словаре');
+    foreach ($dictionary['lg_keys'] as $key) {
+        check(isset($dictionary['keys'][$key]), "lg_keys указывает на несуществующий ключ $key");
+    }
+});
+
+test('LGHelp: override важнее и словаря, и сохранённого пакета (на сервере в пакете "Выключить питание")', function () {
+    $file = ROOT_DIR . '/modules/LGsmartthinq/LGAPI_localization_201.json';
+    check(!file_exists($file), 'в репозитории не должно быть локального кеша 201');
+    file_put_contents($file, json_encode(array('_language' => 'ru-RU', 'pack' => array(
+        '@WM_STATE_POWER_OFF_W' => 'Выключить питание',
+        '@WM_STATE_PAUSE_W' => 'Пауза из пакета',
+        '@WM_WW_FL_SMARTCOURSE_WOOL_SCRIPT_S' => 'Описание из пакета',
+    )), JSON_UNESCAPED_UNICODE));
+    try {
+        $html = LGHelp::render(7, '201');
+        check(strpos($html, '0 = Выключена') !== false, 'override: статус остался "Выключена"');
+        check(strpos($html, '2 = Пауза из пакета') !== false, 'без override русский текст пакета приоритетнее словаря');
+        check(strpos($html, 'Описание из пакета') !== false && strpos($html, 'Программа стирки для шерстяных вещей') === false, 'описание курса: пакет приоритетнее словаря');
+    } finally {
+        unlink($file);
+    }
 });
 
 test('LGHelp: сохранённый пакет LG перебивает словарь только русским текстом', function () {
