@@ -48,7 +48,7 @@
   [#if WASH_RESULT="started"#]<span class="text-success">Команда "старт" отправлена</span>[#endif#]
   [#if WASH_RESULT="stopped"#]<span class="text-success">Команда "стоп" отправлена</span>[#endif#]
   [#if WASH_RESULT="paused"#]<span class="text-success">Команда "пауза" отправлена</span>[#endif#]
-  [#if WASH_RESULT="resumed"#]<span class="text-success">Команда "продолжить" отправлена (если машинка была на паузе, см. лог)</span>[#endif#]
+  [#if WASH_RESULT="resumed"#]<span class="text-success">Команда "продолжить" обработана (отправляется только если машинка на паузе; причина отказа пишется в лог при включённом режиме отладки)</span>[#endif#]
   [#if WASH_RESULT="woken"#]<span class="text-success">Команда "разбудить" отправлена</span>[#endif#]
   [#if WASH_RESULT="smart"#]<span class="text-success">Команда "умный режим" отправлена</span>[#endif#]
   [#if WASH_RESULT="probed"#]<span class="text-success">Ответы сохранены в LGAPI_probe_*.json рядом с модулем:</span>[#endif#]

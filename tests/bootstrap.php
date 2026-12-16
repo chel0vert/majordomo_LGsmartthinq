@@ -88,7 +88,52 @@ function SQLInsert($table, $row)
 
 function SQLUpdate($table, $row)
 {
+    # MySQL в строгом режиме отвергает неверные даты целиком (так упал прод: UPDATED='00-00-00 ::00')
+    if (isset($row['UPDATED']) && !preg_match('/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/', $row['UPDATED'])) {
+        throw new Exception("1292: Incorrect datetime value: '" . $row['UPDATED'] . "' for column UPDATED");
+    }
     $GLOBALS['TEST_DB'][$table][$row['ID']] = $row;
+}
+
+function SQLExec($sql)
+{
+}
+
+# запрос формы и вспомогательные функции фреймворка, которые использует lgsmarthinq_devices_edit.inc.php
+$GLOBALS['TEST_POST'] = array();
+
+function gr($name)
+{
+    return $GLOBALS['TEST_POST'][$name] ?? '';
+}
+
+function toDBDate($date)
+{
+    return $date ? implode('-', array_reverse(explode('/', $date))) : '00-00-00'; # как настоящая: пустое -> '00-00-00'
+}
+
+function fromDBDate($date)
+{
+    return implode('/', array_reverse(explode('-', $date)));
+}
+
+function outHash($rec, &$out)
+{
+    foreach ((array)$rec as $key => $value) {
+        $out[$key] = $value;
+    }
+}
+
+function addLinkedProperty($object, $property, $name)
+{
+}
+
+function removeLinkedProperty($object, $property, $name)
+{
+}
+
+class RedirectSignal extends Exception
+{
 }
 
 class module
@@ -97,14 +142,23 @@ class module
     public $name = 'LGsmartthinq';
     public $title;
     public $module_category;
+    public $owner;
+    public $mode = '';
+    public $tab = '';
+    public $view_mode = '';
+    public $data_source = '';
 
     function getConfig()
     {
         return $this->config;
     }
 
+    public $saved = 0;
+    public $redirected = null;
+
     function saveConfig()
     {
+        $this->saved++;
     }
 
     function checkInstalled()
@@ -113,6 +167,8 @@ class module
 
     function redirect($url)
     {
+        $this->redirected = $url;
+        throw new RedirectSignal($url); # настоящий redirect завершает скрипт
     }
 }
 
@@ -211,14 +267,13 @@ function test_device($extra = array())
     return $device;
 }
 
-function test_module($api = null)
+function test_module($api = null, $debug = false)
 {
     test_db_reset();
-    $GLOBALS['TEST_LOG'] = array();
     $GLOBALS['TEST_METHODS'] = array();
     $module = new LGsmartthinq();
     $module->config = array('API_REFRESH_PERIOD' => 60, 'API_ACCESS_TOKEN' => 'a', 'API_REFRESH_TOKEN' => 'r',
-        'API_USER_NUMBER' => 'u', 'API_COUNTRY' => 'RU', 'API_LANGUAGE' => 'ru-RU');
+        'API_USER_NUMBER' => 'u', 'API_COUNTRY' => 'RU', 'API_LANGUAGE' => 'ru-RU', 'API_DEBUG' => $debug ? 1 : 0);
     $module->api = $api ?: new TestAPI('RU', 'ru-RU');
     return $module;
 }

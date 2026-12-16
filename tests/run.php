@@ -392,7 +392,7 @@ test('LGHelp: сохранённый пакет LG перебивает слов
 # ------------------------------------------------------------ запуск стирки в модуле
 
 test('start_wash: ChildLock блокирует всё', function () {
-    $module = test_module();
+    $module = test_module(null, true);
     $id = test_seed_device(array('ChildLock' => '@CP_ON_EN_W'));
     $module->start_wash($id, 7);
     same(count($module->api->requests), 0, 'ни одного запроса к LG');
@@ -431,7 +431,7 @@ test('start_wash: умный курс скачивается перед Start, �
     $calls = control_calls($api);
     same($calls[count($calls) - 1], array('Start', array(27, 3, 5, 4, 1, 0, 0, 0, 0, 0, 3, 0, 75, 0)), 'Start с Course=27, SmartCourse=75');
 
-    $module = test_module();
+    $module = test_module(null, true);
     $id = test_seed_device();
     $api = $module->api;
     monitor_ok($api);
@@ -506,7 +506,7 @@ test('pause_wash / resume_wash: пауза = Stop, продолжение = Star
 
 test('resume_wash: не на паузе, нет данных, ChildLock - ничего не отправляется', function () {
     foreach (array(6 => 'идёт стирка', 1 => 'начальное состояние', 0 => 'выключена') as $state => $why) {
-        $module = test_module();
+        $module = test_module(null, true);
         $id = test_seed_device();
         paused_monitor($module->api, array(0 => $state));
         $module->resume_wash($id);
@@ -650,6 +650,363 @@ test('processCycle: пропавшее из аккаунта устройств�
     same(db_value($old, 'MissingCount'), $before, 'пустой список (сбой API) ничего не помечает');
 });
 
+# ------------------------------------------------------------ режим отладки: без него ничего не выводится
+
+# Прямые вызовы debmes/echo/print и т.п. допустимы только внутри обёрток log() (LGAPI) и debug_log() (модуль)
+function output_outside_wrappers($file)
+{
+    $banned = array('debmes', 'print_r', 'var_dump', 'var_export', 'error_log', 'printf', 'vprintf');
+    $tokens = token_get_all(file_get_contents($file));
+    $violations = array();
+    $stack = array();
+    $depth = 0;
+    $pending = null;
+    $count = count($tokens);
+    for ($i = 0; $i < $count; $i++) {
+        $token = $tokens[$i];
+        if (is_array($token)) {
+            list($id, $text, $line) = $token;
+            if ($id === T_FUNCTION) {
+                $j = $i + 1;
+                while (is_array($tokens[$j]) && $tokens[$j][0] === T_WHITESPACE) {
+                    $j++;
+                }
+                $pending = is_array($tokens[$j]) ? $tokens[$j][1] : '{closure}';
+            }
+            if ($id === T_CURLY_OPEN || $id === T_DOLLAR_OPEN_CURLY_BRACES) {
+                $depth++;
+            }
+            $current = $stack ? end($stack)[0] : '';
+            $allowed = in_array($current, array('log', 'debug_log'), true);
+            $is_output = in_array($id, array(T_ECHO, T_PRINT, T_INLINE_HTML), true);
+            if ($id === T_STRING && in_array(strtolower($text), $banned, true)) {
+                $prev = $tokens[$i - 1];
+                $j = $i + 1;
+                while (is_array($tokens[$j]) && $tokens[$j][0] === T_WHITESPACE) {
+                    $j++;
+                }
+                $is_call = $tokens[$j] === '(' && !(is_array($prev) && in_array($prev[0], array(T_OBJECT_OPERATOR, T_DOUBLE_COLON, T_FUNCTION), true));
+                $is_output = $is_output || $is_call;
+            }
+            if ($is_output && !$allowed) {
+                $violations[] = basename($file) . ':' . $line . ' ' . trim($text) . ($current !== '' ? " (в $current)" : '');
+            }
+        } else if ($token === '{') {
+            $depth++;
+            if ($pending !== null) {
+                $stack[] = array($pending, $depth);
+                $pending = null;
+            }
+        } else if ($token === '}') {
+            if ($stack && end($stack)[1] === $depth) {
+                array_pop($stack);
+            }
+            $depth--;
+        }
+    }
+    return $violations;
+}
+
+test('отладка: прямых debmes/echo/print нет нигде, кроме обёрток log() и debug_log()', function () {
+    $violations = array();
+    foreach (array_merge(glob(ROOT_DIR . '/modules/LGsmartthinq/*.php'), glob(ROOT_DIR . '/scripts/*.php')) as $file) {
+        $violations = array_merge($violations, output_outside_wrappers($file));
+    }
+    same($violations, array(), 'вывод мимо режима отладки');
+    # сама проверка рабочая: на заведомо плохом коде находит нарушения
+    $bad = tempnam(sys_get_temp_dir(), 'lg') . '.php';
+    file_put_contents($bad, "<?php\nfunction ok(){ echo 'x'; }\nfunction log(\$m){ debmes(\$m); echo \$m; }\n");
+    try {
+        same(count(output_outside_wrappers($bad)), 1, 'находит echo вне обёртки и пропускает обёртку');
+    } finally {
+        unlink($bad);
+    }
+});
+
+# сценарии, в которых модуль раньше что-то писал: ошибки LG, сбои, пропуски команд
+function noisy_scenarios($debug)
+{
+    # 1. API: ошибки LG, повторы, сбой токенов
+    $api = new TestAPI('RU', 'ru-RU');
+    $api->set_debug($debug);
+    $api->set_api_property('refresh_token', 'SECRET-REFRESH-TOKEN');
+    $api->set_api_property('access_token', 'SECRET-ACCESS-TOKEN');
+    foreach (array('0009', '0011', '0106', '9999', '0000') as $code) {
+        $api->routes['rtiControl'] = array(array('returnCd' => $code));
+        $api->lgedm_post('https://x/rti/rtiControl', array('cmd' => 'Control', 'cmdOpt' => 'Operation', 'value' => 'Start'), null, 'lgedmRoot');
+    }
+    $api->routes['network-status'] = array(array('_raw' => array('resultCode' => '9999')));
+    $api->get_network_status(test_device());
+    $api->routes['gateway-uri'] = array(array('_raw' => array('resultCode' => '0000', 'result' => array('empUri' => 'https://emp/', 'thinq1Uri' => 'https://t1/', 'thinq2Uri' => 'https://t2/', 'uris' => array('empOauthBaseUri' => 'https://oauth/')))));
+    $api->routes['token'] = array(array('_raw' => array('error' => 'invalid_grant')));
+    $api->get_new_access_token('SECRET-REFRESH-TOKEN');
+    $api->parse_redirected_url('https://x/?code=C&user_number=U&oauth2_backend_url=https%3A%2F%2Fb%2F');
+    $api->login();
+    $api->set_api_property('refresh_token', null);
+    $api->update_access_token();
+    # 2. умные курсы, продолжение, локализация, отсутствующий курс
+    $api = new TestAPI('RU', 'ru-RU');
+    $api->set_debug($debug);
+    $api->routes['courseUpdate'] = array(array('returnCd' => '9999'));
+    $api->download_smart_course(test_device(), 75);
+    $api->download_smart_course(test_device(), 7);
+    $api->routes['courseUpdate'] = array(array('returnCd' => '0000'));
+    $api->download_smart_course(test_device(), 75);
+    $api->routes['courseUpdate'] = array(array('returnCd' => '0000', 'workId' => 'W'));
+    $api->routes['workList'] = array(array('returnCd' => '0000', 'item' => array('status' => 'E')));
+    $api->download_smart_course(test_device(), 75);
+    $api->start_smart_mode(test_device(), 'NOPE');
+    $api->make_start_programm(test_device(), 99, null);
+    paused_monitor($api, array(0 => 6));
+    $api->resume_program(test_device());
+    $api->routes['rtiMon'] = array(array('returnCd' => '0000'));
+    $api->resume_program(test_device());
+    $dev = test_device(array('deviceType' => '9991', 'langPackProductTypeUri' => 'https://x/p'));
+    $api->get_device_localization($dev);
+    $api->get_device_localization(test_device(array('deviceType' => '9991', 'langPackProductTypeUri' => 'https://x/p', 'langPackModelUri' => 'https://x/m')));
+    # 3. модуль: пропуски команд, ChildLock, сбои, цикл опроса
+    $module = test_module(null, $debug);
+    $module->config['API_ACCESS_TOKEN'] = 'SECRET-ACCESS-TOKEN';
+    $module->config['API_REFRESH_TOKEN'] = 'SECRET-REFRESH-TOKEN';
+    $id = test_seed_device(array('ChildLock' => '@CP_ON_EN_W'));
+    $module->start_wash($id, 7);
+    $module->start_wash(9999, 7);
+    $module->start_smart_mode($id);
+    $module->pause_wash($id);
+    $module->resume_wash($id);
+    $module->resume_wash(9999);
+    $module->stop_wash(9999);
+    $module->wake_up_device(9999);
+    $module->set_custom_program(9999, 7, array());
+    $module->wake_up_and_wait(test_device()); # не просыпается
+    $capi = new CycleAPI('RU', 'ru-RU');
+    $capi->routes['rtiMon'] = array(array('returnCd' => '0009'));
+    $capi->listed = array(api_device('A'));
+    $module = test_module($capi, $debug);
+    $old = test_seed_device(array(), array('DEVICE_ID' => 'OLD'));
+    for ($i = 0; $i < 3; $i++) {
+        $module->processCycle();
+    }
+}
+
+test('отладка выключена: ни строки в лог и ни байта в консоль', function () {
+    $GLOBALS['TEST_LOG'] = array();
+    ob_start();
+    try {
+        noisy_scenarios(false);
+    } finally {
+        $console = ob_get_clean();
+    }
+    same($GLOBALS['TEST_LOG'], array(), 'лог (debmes)');
+    same($console, '', 'консоль (stdout)');
+});
+
+test('отладка включена: пишет и в лог, и в консоль, но без токенов, заголовков и дампов ответов', function () {
+    $GLOBALS['TEST_LOG'] = array();
+    ob_start();
+    try {
+        noisy_scenarios(true);
+    } finally {
+        $console = ob_get_clean();
+    }
+    $log = implode("\n", $GLOBALS['TEST_LOG']);
+    check(count($GLOBALS['TEST_LOG']) > 30, 'лог не пустой: ' . count($GLOBALS['TEST_LOG']));
+    foreach (array('LG API ошибка 0009', 'LG API ошибка 0011', 'POST rtiControl', 'download_smart_course:', 'не на паузе', 'защита от детей', 'отсутствует в аккаунте LG') as $expected) {
+        check(strpos($log, $expected) !== false, "в логе отладки нет записи: $expected");
+    }
+    check($console !== '', 'в консоль (CLI) выводятся сообщения, помеченные как консольные');
+    foreach (array('SECRET-ACCESS-TOKEN', 'SECRET-REFRESH-TOKEN', 'x-emp-token', 'x-api-key', 'Bearer', 'lgemp-x-signature', 'x-lge-oauth-signature') as $secret) {
+        check(strpos($log . $console, $secret) === false, "в логе/консоли не должно быть: $secret");
+    }
+});
+
+test('отладка по умолчанию выключена: новый API, настройки без ключа API_DEBUG (после обновления), пустое значение', function () {
+    same((new LGAPI('RU', 'ru-RU'))->is_debug(), false, 'новый объект LGAPI');
+    foreach (array('нет ключа' => null, 'пустая строка' => '', 'ноль' => 0, 'строка "0"' => '0') as $name => $value) {
+        $module = test_module(null, false);
+        if ($value === null) {
+            unset($module->config['API_DEBUG']);
+        } else {
+            $module->config['API_DEBUG'] = $value;
+        }
+        $module->set_tokens_to_api();
+        same($module->api->is_debug(), false, "API_DEBUG: $name -> выключено");
+        $GLOBALS['TEST_LOG'] = array();
+        ob_start();
+        $module->debug_log('x', true);
+        $module->api->log('y', true);
+        same(array(ob_get_clean(), $GLOBALS['TEST_LOG']), array('', array()), "API_DEBUG: $name -> тишина");
+    }
+});
+
+test('форма настроек: галочка отладки - ключ в шаблон только когда включено (0 в [#if#] на PHP 8 считается заданным)', function () {
+    foreach (array('включено' => array(1, true), 'выключено' => array(0, false), 'нет ключа' => array(null, false), 'пусто' => array('', false)) as $name => $case) {
+        $module = test_module(null, false);
+        if ($case[0] === null) {
+            unset($module->config['API_DEBUG']);
+        } else {
+            $module->config['API_DEBUG'] = $case[0];
+        }
+        $out = array('API_DEBUG' => 'осталось от прошлого');
+        $module->debug_flag_to_out($out);
+        same(array_key_exists('API_DEBUG', $out), $case[1], "$name: ключ API_DEBUG в шаблон " . ($case[1] ? 'передаётся' : 'не передаётся'));
+        if ($case[1]) {
+            same($out['API_DEBUG'], 1, "$name: значение 1");
+        }
+    }
+});
+
+function run_admin($module, $view_mode, $globals = array())
+{
+    foreach (array('api_debug', 'api_country', 'api_language', 'api_refresh_period', 'api_redirected_url') as $name) {
+        unset($GLOBALS[$name]);
+    }
+    foreach ($globals as $name => $value) {
+        $GLOBALS[$name] = $value;
+    }
+    $module->view_mode = $view_mode;
+    $module->redirected = null;
+    $module->saved = 0;
+    $out = array();
+    try {
+        $module->admin($out);
+    } catch (RedirectSignal $e) {
+    }
+    return $out;
+}
+
+test('настройки: режим отладки - отдельный запрос update_debug, токены и остальные настройки не затрагиваются', function () {
+    $module = test_module(null, false);
+    $before = $module->config;
+    unset($before['API_DEBUG']);
+    run_admin($module, 'update_debug', array('api_debug' => '1'));
+    same($module->config['API_DEBUG'], 1, 'включено');
+    same($module->saved, 1, 'настройки сохранены');
+    same($module->redirected, '?', 'redirect после сохранения');
+    same(count($module->api->requests), 0, 'ни одного запроса к LG (вход не выполняется)');
+    $after = $module->config;
+    unset($after['API_DEBUG']);
+    same($after, $before, 'токены, страна, язык, период и прочее не изменились');
+
+    run_admin($module, 'update_debug', array()); # неотмеченная галочка в запросе отсутствует
+    same($module->config['API_DEBUG'], 0, 'выключено');
+    $after = $module->config;
+    unset($after['API_DEBUG']);
+    same($after, $before, 'и при выключении настройки не затронуты');
+});
+
+test('настройки: кнопка "Обновить" (update_settings) режим отладки не меняет', function () {
+    foreach (array(1, 0) as $debug) {
+        $module = test_module(null, (bool)$debug);
+        run_admin($module, 'update_settings', array('api_country' => 'RU', 'api_language' => 'ru-RU', 'api_refresh_period' => '30', 'api_redirected_url' => ''));
+        same($module->config['API_DEBUG'], $debug, "API_DEBUG=$debug сохранился как был");
+        same($module->config['API_REFRESH_PERIOD'], '30', 'остальные настройки обновились');
+        same($module->config['API_ACCESS_TOKEN'], 'a', 'токен на месте');
+        same($module->saved, 1, 'сохранено');
+    }
+});
+
+test('форма настроек: галочка отладки в отдельной форме после основной, а не внутри неё', function () {
+    $html = file_get_contents(ROOT_DIR . '/templates/LGsmartthinq/action_admin.html');
+    same(substr_count($html, 'name="api_debug"'), 1, 'галочка одна');
+    $main_end = strpos($html, '</form>');
+    $checkbox = strpos($html, 'name="api_debug"');
+    check($main_end !== false && $checkbox > $main_end, 'галочка стоит после закрытия основной формы');
+    check(strpos(substr($html, 0, $main_end), 'update_settings') !== false, 'основная форма - update_settings');
+    $own_form = substr($html, $main_end, $checkbox - $main_end);
+    check(strpos($own_form, '<form') !== false && strpos($own_form, 'value="update_debug"') !== false, 'у галочки своя форма с view_mode=update_debug');
+    same(substr_count(substr($html, 0, $main_end), 'api_debug'), 0, 'в основной форме про api_debug ничего нет');
+});
+
+test('отладка: ответ 0000 в лог не пишется, остальные коды - одной компактной строкой без тел и заголовков', function () {
+    $GLOBALS['TEST_LOG'] = array();
+    $api = new TestAPI('RU', 'ru-RU');
+    $api->set_debug(true);
+    $api->routes['rtiControl'] = array(array('returnCd' => '0000', 'secretField' => 'тело ответа'));
+    $api->lgedm_post('https://x/rti/rtiControl', array('cmd' => 'Control', 'cmdOpt' => 'Operation', 'value' => 'Start', 'data' => 'ДАННЫЕ'), null, 'lgedmRoot');
+    $api->routes['network-status'] = array(array('_raw' => array('resultCode' => '0000', 'result' => array())));
+    $api->get_network_status(test_device());
+    same($GLOBALS['TEST_LOG'], array(), 'успешные запросы (POST и GET с кодом 0000) не логируются');
+
+    $api->routes['rtiControl'] = array(array('returnCd' => '0106'));
+    $api->lgedm_post('https://x/rti/rtiControl', array('cmd' => 'Control', 'cmdOpt' => 'Operation', 'value' => 'Start'), null, 'lgedmRoot');
+    same($GLOBALS['TEST_LOG'], array('POST rtiControl Control/Operation/Start -> 0106'), '0106 (не в сети) - одна строка');
+
+    $GLOBALS['TEST_LOG'] = array();
+    $api->routes['rtiControl'] = array(array('returnCd' => '0009'));
+    $api->lgedm_post('https://x/rti/rtiControl', array('cmd' => 'Control', 'cmdOpt' => 'Operation', 'value' => 'Start'), null, 'lgedmRoot');
+    same(count($GLOBALS['TEST_LOG']), 2, 'ошибка: строка запроса и строка с причиной (повторов нет)');
+    check(strpos($GLOBALS['TEST_LOG'][1], 'Device does not exist') !== false, 'причина понятна');
+
+    $GLOBALS['TEST_LOG'] = array();
+    $api->routes['rtiControl'] = array(array('returnCd' => '9999'), array('returnCd' => '9999'), array('returnCd' => '0000'));
+    $api->lgedm_post('https://x/rti/rtiControl', array('cmd' => 'Control', 'cmdOpt' => 'Operation', 'value' => 'Start'), null, 'lgedmRoot');
+    check(strpos(implode("\n", $GLOBALS['TEST_LOG']), '-> 0000') === false, 'успешная попытка после неудачных тоже не пишется');
+    check(strpos(implode("\n", $GLOBALS['TEST_LOG']), '(попытка 2)') !== false, 'неудачные попытки видны');
+});
+
+test('отладка: флаг из настройки модуля доходит до LGAPI, форма настроек содержит галочку', function () {
+    $module = test_module(null, false);
+    $module->set_tokens_to_api();
+    same($module->api->is_debug(), false, 'выключено в настройках - выключено в API');
+    $module = test_module(null, true);
+    $module->set_tokens_to_api();
+    same($module->api->is_debug(), true, 'включено в настройках - включено в API');
+    $module->config['API_DEBUG'] = 0;
+    $GLOBALS['TEST_LOG'] = array();
+    $module->debug_log('не должно попасть в лог');
+    same($GLOBALS['TEST_LOG'], array(), 'debug_log уважает настройку');
+    $form = file_get_contents(ROOT_DIR . '/templates/LGsmartthinq/action_admin.html');
+    check(strpos($form, 'name="api_debug"') !== false && strpos($form, '[#if API_DEBUG#] checked[#endif#]') !== false, 'галочка в форме настроек');
+    $class = file_get_contents(ROOT_DIR . '/modules/LGsmartthinq/LGsmartthinq.class.php');
+    foreach (array("global \$api_debug;", "\$this->config['API_DEBUG'] = \$api_debug ? 1 : 0;", "\$out['API_DEBUG']") as $needle) {
+        check(strpos($class, $needle) !== false, "admin() не обрабатывает флаг: $needle");
+    }
+});
+
+# ------------------------------------------------------------ карточка устройства (lgsmarthinq_devices_edit.inc.php)
+
+function run_card($module, $id, $post, $wash_action = '', $mode = 'update')
+{
+    $GLOBALS['TEST_POST'] = $post;
+    $GLOBALS['wash_action'] = $wash_action;
+    $GLOBALS['wash_course'] = $post['wash_course'] ?? '';
+    $module->owner = (object)array('name' => 'LGsmartthinq');
+    $module->mode = $mode;
+    $module->tab = '';
+    $out = array();
+    $runner = Closure::bind(function () use (&$out, $id) {
+        require ROOT_DIR . '/modules/LGsmartthinq/lgsmarthinq_devices_edit.inc.php';
+    }, $module, 'LGsmartthinq');
+    $runner();
+    return $out;
+}
+
+test('карточка: сохранение без полей даты не пишет 00-00-00 (SQL 1292 на проде)', function () {
+    $module = test_module();
+    $id = test_seed_device(array(), array('TITLE' => 'Старое имя'));
+    $out = run_card($module, $id, array('title' => 'Новое имя', 'linked_object' => 'washer'));
+    $row = SQLSelectOne("SELECT * FROM lgsmarthinq_devices WHERE ID='$id'");
+    same($row['TITLE'], 'Новое имя', 'запись сохранена');
+    check(preg_match('/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/', $row['UPDATED']) === 1, "UPDATED - корректная дата, а не '" . $row['UPDATED'] . "'");
+    check(!isset($out['ERR']), 'без ошибок формы');
+    run_card($module, $id, array('title' => 'С датой', 'updated_date' => '16/12/2026'));
+});
+
+test('карточка: кнопки управления не сохраняют запись, но выполняют команду', function () {
+    foreach (array('stop' => 'stopped', 'pause' => 'paused', 'wake' => 'woken') as $action => $result) {
+        $module = test_module();
+        $id = test_seed_device(array(), array('TITLE' => 'Старое имя'));
+        monitor_ok($module->api);
+        $out = run_card($module, $id, array('title' => 'Не должно сохраниться'), $action);
+        $row = SQLSelectOne("SELECT * FROM lgsmarthinq_devices WHERE ID='$id'");
+        same($row['TITLE'], 'Старое имя', "$action: запись устройства не тронута");
+        same($out['WASH_RESULT'], $result, "$action: команда обработана");
+        same(array_key_exists('HAS_SMART_MODE', $out), true, 'у 201 есть умный режим -> кнопка показывается');
+        check(count($module->api->requests_to('rtiControl')) >= 1, "$action: команда ушла в LG");
+    }
+});
+
 # ------------------------------------------------------------ прогон
 
 $filter = $argv[1] ?? '';
@@ -660,6 +1017,7 @@ foreach ($TESTS as $name => $fn) {
         continue;
     }
     $run++;
+    $GLOBALS['TEST_LOG'] = array();
     try {
         $fn();
         echo "PASS  $name\n";

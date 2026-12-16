@@ -71,6 +71,17 @@ Redirected url*:
 </div>
 </fieldset>
 </form>
+<!-- Режим отладки - отдельная форма и отдельный запрос (view_mode=update_debug): кнопка "Обновить" выше заново
+     выполняет вход по Redirected url и может сбросить авторизацию, поэтому отладку через неё не переключаем -->
+<form action="?" method="post" class="form-inline" style="margin:10px 0 15px">
+ <input type="hidden" name="view_mode" value="update_debug">
+ <label><input type="checkbox" name="api_debug" value="1"[#if API_DEBUG#] checked[#endif#] onchange="this.form.submit()">
+  Режим отладки: писать в лог (debmes, канал lgsmarthinq) и в консоль демона</label>
+ <button type="submit" class="btn btn-default btn-sm">Сохранить</button>
+ <div class="help-block">Выключено - модуль ничего не пишет ни в лог, ни в консоль (ошибки видны в свойстве
+ устройства ApiError на вкладке "Данные"). Токены и заголовки запросов в лог не попадают в любом режиме.
+ Сохраняется отдельно от настроек выше: токены и остальные настройки не затрагиваются.</div>
+</form>
 </div>
  <!-- action usual -->
  [#if DATA_SOURCE="lgsmarthinq_devices" || DATA_SOURCE=""#]

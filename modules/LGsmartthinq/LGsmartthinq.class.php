@@ -140,14 +140,24 @@ class LGsmartthinq extends module
         global $api_url;
         global $api_redirected_url;
         $this->getConfig();
-        $out['API_COUNTRY'] = $this->config['API_COUNTRY'];
-        $out['API_LANGUAGE'] = $this->config['API_LANGUAGE'];
-        $out['API_REFRESH_PERIOD'] = $this->config['API_REFRESH_PERIOD'];
-        $out['API_REDIRECTED_URL'] = $this->config['API_REDIRECTED_URL'];
+        if ($this->view_mode == 'update_debug') {
+            # отдельный запрос: только режим отладки, без входа в LG и без записи токенов/остальных настроек
+            global $api_debug;
+            $this->config['API_DEBUG'] = $api_debug ? 1 : 0; # неотмеченная галочка в запросе отсутствует
+            $this->saveConfig();
+            $this->redirect("?");
+            return;
+        }
+        $out['API_COUNTRY'] = $this->config['API_COUNTRY'] ?? '';
+        $out['API_LANGUAGE'] = $this->config['API_LANGUAGE'] ?? '';
+        $out['API_REFRESH_PERIOD'] = $this->config['API_REFRESH_PERIOD'] ?? '';
+        $out['API_REDIRECTED_URL'] = $this->config['API_REDIRECTED_URL'] ?? '';
+        $this->debug_flag_to_out($out);
+        $this->api->set_debug(!empty($this->config['API_DEBUG']));
         global $api_country;
         global $api_language;
-        $this->api->set_api_property("country", $this->config['API_COUNTRY']);
-        $this->api->set_api_property("language", $this->config['API_LANGUAGE']);
+        $this->api->set_api_property("country", $this->config['API_COUNTRY'] ?? '');
+        $this->api->set_api_property("language", $this->config['API_LANGUAGE'] ?? '');
         $this->api->check_gateway();
         $out['OAUTH_URL'] = $this->api->oauth_url();
         if ($this->view_mode == 'update_settings') {
@@ -280,7 +290,6 @@ class LGsmartthinq extends module
                 $linked_method = $values['LINKED_METHOD'];
                 $device_id = $values['DEVICE_ID'];
                 $Programm = gg("$linked_object.Programm");
-                #debmes("property: $property value: $value", 'lgsmarthinq');
                 if ($property == 'command') {
                     if ($value == 'Start' && $Programm >= 0) {
                         $this->start_wash($device_id, $Programm);
@@ -349,14 +358,14 @@ class LGsmartthinq extends module
         $this->set_tokens_to_api();
         $device = $this->getDeviceByID($device_id);
         if (!$device || !$device->deviceId) {
-            debmes("start_wash: device not found, device_id='$device_id'", 'lgsmarthinq');
+            $this->debug_log("start_wash: device not found, device_id='$device_id'");
             return Null;
         }
         if (!isset($course) || $course === '') {
             $course = $device->Course;
         }
         if (!isset($course) || $course === '') {
-            debmes("start_wash: no program (course) specified for device_id='$device_id'", 'lgsmarthinq');
+            $this->debug_log("start_wash: no program (course) specified for device_id='$device_id'");
             return Null;
         }
         if ($this->child_lock_on($device_id, 'start_wash')) {
@@ -368,7 +377,7 @@ class LGsmartthinq extends module
         if ($this->api->is_smart_course($device, $course)) {
             # как в приложении LG: умный курс сначала скачивается в машинку, потом запускается
             if (!$this->api->download_smart_course($device, $course, $params)) {
-                debmes("start_wash: умный курс '$course' не скачался в устройство device_id='$device_id', Start не отправляется", 'lgsmarthinq');
+                $this->debug_log("start_wash: умный курс '$course' не скачался в устройство device_id='$device_id', Start не отправляется");
                 return Null;
             }
         } else if ($params) {
@@ -384,7 +393,7 @@ class LGsmartthinq extends module
         $wake->Programm = Null; # иначе к WakeUp прикрепились бы данные курса от Start
         $this->api->start_command($wake, 'Control', 'Operation', 'WakeUp', Null);
         if (!$this->api->wait_until_awake($wake)) {
-            debmes("wake_up_and_wait: устройство deviceId='$device->deviceId' не подтвердило пробуждение за 20 с, продолжаю", 'lgsmarthinq');
+            $this->debug_log("wake_up_and_wait: устройство deviceId='$device->deviceId' не подтвердило пробуждение за 20 с, продолжаю");
             return false;
         }
         return true;
@@ -419,7 +428,7 @@ class LGsmartthinq extends module
         if ($this->get_device_property($device_id, 'ChildLock') != '@CP_ON_EN_W') {
             return false;
         }
-        debmes("$caller: device_id='$device_id' - включена защита от детей на панели, Start не отправляется. Снимите блокировку руками на самой машинке", 'lgsmarthinq');
+        $this->debug_log("$caller: device_id='$device_id' - включена защита от детей на панели, Start не отправляется. Снимите блокировку руками на самой машинке");
         return true;
     }
 
@@ -437,7 +446,7 @@ class LGsmartthinq extends module
         $this->set_tokens_to_api();
         $device = $this->getDeviceByID($device_id);
         if (!$device || !$device->deviceId) {
-            debmes("start_smart_mode: device not found, device_id='$device_id'", 'lgsmarthinq');
+            $this->debug_log("start_smart_mode: device not found, device_id='$device_id'");
             return Null;
         }
         if ($this->child_lock_on($device_id, 'start_smart_mode')) {
@@ -477,7 +486,7 @@ class LGsmartthinq extends module
         $this->set_tokens_to_api();
         $device = $this->getDeviceByID($device_id);
         if (!$device || !$device->deviceId) {
-            debmes("resume_wash: device not found, device_id='$device_id'", 'lgsmarthinq');
+            $this->debug_log("resume_wash: device not found, device_id='$device_id'");
             return Null;
         }
         if ($this->child_lock_on($device_id, 'resume_wash')) {
@@ -529,7 +538,7 @@ class LGsmartthinq extends module
         $this->set_tokens_to_api();
         $device = $this->getDeviceByID($device_id);
         if (!$device || !$device->deviceId) {
-            debmes("set_custom_program: device not found, device_id='$device_id'", 'lgsmarthinq');
+            $this->debug_log("set_custom_program: device not found, device_id='$device_id'");
             return Null;
         }
         $device->Course = $course;
@@ -542,7 +551,7 @@ class LGsmartthinq extends module
         $this->set_tokens_to_api();
         $device = $this->getDeviceByID($device_id);
         if (!$device || !$device->deviceId) {
-            debmes("send_simple_command: device not found, device_id='$device_id'", 'lgsmarthinq');
+            $this->debug_log("send_simple_command: device not found, device_id='$device_id'");
             return Null;
         }
         return $this->api->start_command($device, 'Control', $command, $value, Null);
@@ -572,6 +581,7 @@ class LGsmartthinq extends module
         $access_token = $this->config['API_ACCESS_TOKEN'];
         $refresh_token = $this->config['API_REFRESH_TOKEN'];
         $user_number = $this->config['API_USER_NUMBER'];
+        $this->api->set_debug(!empty($this->config['API_DEBUG']));
         if (isset($access_token)) {
             $this->api->set_access_token($access_token);
         }
@@ -586,6 +596,34 @@ class LGsmartthinq extends module
         if (isset($country) && isset($language)) {
             $this->api->set_api_property("country", $country);
             $this->api->set_api_property("language", $language);
+        }
+    }
+
+    /**
+     * Флаг для [#if API_DEBUG#] в форме настроек. Ключ задаётся только когда режим включён: шаблонизатор Majordomo
+     * проверяет значение сравнением с пустой строкой, а в PHP 8 `0 != ''` истинно - 0 считался бы "заданным",
+     * и галочка не снималась бы никогда.
+     */
+    function debug_flag_to_out(&$out)
+    {
+        unset($out['API_DEBUG']);
+        if (!empty($this->config['API_DEBUG'])) {
+            $out['API_DEBUG'] = 1;
+        }
+    }
+
+    /**
+     * Единственное место, откуда модуль пишет в лог (debmes) и в консоль. Без настройки "Режим отладки"
+     * (API_DEBUG) не выводится ничего. В консоль - только из CLI (демон опроса), чтобы не портить страницы админки.
+     */
+    function debug_log($message, $console = false)
+    {
+        if (empty($this->config['API_DEBUG'])) {
+            return;
+        }
+        debmes($message, 'lgsmarthinq');
+        if ($console && PHP_SAPI === 'cli') {
+            echo $message . "\n";
         }
     }
 
@@ -630,10 +668,9 @@ class LGsmartthinq extends module
                 if (!$device_id) {
                     $device_id = $this->addDevice2MJD($device);
                     if ($device_id) {
-                        debmes("added device: '$device->deviceId' => '$device_id' id in DB ", 'lgsmarthinq');
+                        $this->debug_log("added device: '$device->deviceId' => '$device_id' id in DB ");
                     } else {
-                        debmes("Cannot add device. No deviceId from api: Device:", 'lgsmarthinq');
-                        debmes($device, 'lgsmarthinq');
+                        $this->debug_log("Cannot add device. No deviceId from api");
                     }
                 }
                 if ($device_id) {
@@ -657,7 +694,7 @@ class LGsmartthinq extends module
                         $error_code = $this->api->get_state_error_code();
                         if ($error_code !== Null) {
                             $error_message = "[$error_code] " . $this->api->return_code_message($error_code);
-                            debmes("device_id=$device_id (deviceId=$device->deviceId): $error_message, опрос состояния пропущен", 'lgsmarthinq');
+                            $this->debug_log("device_id=$device_id (deviceId=$device->deviceId): $error_message, опрос состояния пропущен");
                             $prop_to_update['ApiError'] = $error_message;
                         } else {
                             foreach ((array)$decoded_properties as $key => $value) {
@@ -702,7 +739,7 @@ class LGsmartthinq extends module
             if ($count >= self::MISSING_CYCLES) {
                 $message = 'Устройство отсутствует в аккаунте LG (удалено или перепривязано в приложении ThinQ)';
                 if ($count == self::MISSING_CYCLES) {
-                    debmes("device_id=" . $row['ID'] . " (deviceId=" . $row['DEVICE_ID'] . "): $message", 'lgsmarthinq');
+                    $this->debug_log("device_id=" . $row['ID'] . " (deviceId=" . $row['DEVICE_ID'] . "): $message");
                 }
                 $this->set_device_property($row['ID'], 'ApiError', $message, $prop);
             }
@@ -797,13 +834,11 @@ EOD;
         if (isset($values) && isset($values['ID'])) {
             $values['VALUE'] = "$value";
             SQLUpdate('lgsmarthinq', $values);
-            #debmes("update property $property => $value ", 'lgsmarthinq');
         } else {
             $values = array(
                 'TITLE' => $property,
                 'VALUE' => "$value",
             );
-            #debmes("insert property $property => $value", 'lgsmarthinq');
             SQLInsert('lgsmarthinq', $values);
         }
         return $values;
@@ -834,15 +869,14 @@ EOD;
     {
         $result = Null;
         if (!$value) {
-            debmes("Can not get device id by value '$value' and field '$field'", 'lgsmarthinq');
+            $this->debug_log("Can not get device id by value '$value' and field '$field'");
             return Null;
         }
         $select = "SELECT * FROM lgsmarthinq_devices WHERE $field='$value'";
         try {
             $values = SQLSelectOne($select);
         } catch (Exception $e) {
-            echo $e->getMessage() . "\n";
-            debmes($e->getMessage(), 'lgsmarthinq');
+            $this->debug_log($e->getMessage(), true);
             $values = Null;
         }
         if (!empty($values['ID'])) {
@@ -924,7 +958,6 @@ EOD;
                 'LINKED_OBJECT' => isset($device_values['LINKED_OBJECT']) ? $device_values['LINKED_OBJECT'] : 0,
 				'UPDATED' => date('Y-m-d H:i:s'),
             );
-            #debmes("insert device id($id) property $property => $value", 'lgsmarthinq');
             SQLInsert('lgsmarthinq_values', $values);
         }
 		
