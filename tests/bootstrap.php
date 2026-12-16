@@ -147,6 +147,11 @@ class module
     public $tab = '';
     public $view_mode = '';
     public $data_source = '';
+    public $id = '';
+    public $edit_mode = '';
+    public $action = '';
+    public $result = '';
+    public $data = array();
 
     function getConfig()
     {
@@ -253,6 +258,33 @@ class TestAPI extends LGAPI
         return array_values(array_filter($this->requests, function ($r) use ($segment) {
             return $r[0] === $segment;
         }));
+    }
+}
+
+/** TestAPI с настоящей проверкой шлюза LG (check_gateway), сеть по-прежнему подменена */
+class RealGatewayAPI extends TestAPI
+{
+    function check_gateway()
+    {
+        LGAPI::check_gateway();
+    }
+
+    function gateway_requests()
+    {
+        return count($this->requests_to('gateway-uri'));
+    }
+}
+
+function gateway_reply($thinq1 = 'https://t1/api')
+{
+    return array('_raw' => array('resultCode' => '0000', 'result' => array('empUri' => 'https://emp', 'thinq1Uri' => $thinq1,
+        'thinq2Uri' => 'https://t2/', 'uris' => array('empOauthBaseUri' => 'https://oauth/'))));
+}
+
+function gateway_cache_cleanup()
+{
+    foreach (glob(ROOT_DIR . '/modules/LGsmartthinq/LGAPI_gateway_*.json*') as $file) {
+        unlink($file);
     }
 }
 

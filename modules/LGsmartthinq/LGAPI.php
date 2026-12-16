@@ -30,6 +30,7 @@ class LGAPI
     private $api_devices_root = Null;
     private $localization_tried = array();
     private $debug = false;
+    private $gateway_failed_at = 0;
     private $oauth_root; # теоретически может отличаться в зависимости от региона
     private $country = 'RU';
     private $language = 'ru-RU';
@@ -264,16 +265,52 @@ class LGAPI
 
     function gateway_info()
     {
-        return $this->lgedm_get($this->GATEWAY_URL, array('x-country-code' => $this->country, 'x-language-code' => $this->language));
+        return $this->lgedm_get($this->GATEWAY_URL, array('x-country-code' => $this->country, 'x-language-code' => $this->language), Null, 2);
+    }
+
+    # Адреса сервисов LG (шлюз) почти не меняются: хранятся в файле на сутки отдельно для страны и языка и общие для демона
+    # и страниц админки. Раньше запрос к шлюзу уходил перед каждым обращением к API и при каждом открытии страницы.
+    function gateway_cache_file()
+    {
+        return __DIR__ . '/LGAPI_gateway_' . preg_replace('/[^A-Za-z0-9_-]/', '', $this->country . '_' . $this->language) . '.json';
+    }
+
+    private function apply_gateway($info)
+    {
+        if (!is_array($info) || empty($info['thinq1Uri']) || empty($info['thinq2Uri'])) {
+            return false;
+        }
+        $this->auth_base = $info['empUri'] ?? Null;
+        $this->api_devices_root = $info['thinq1Uri'];
+        $this->api_root = $info['thinq2Uri'];
+        $this->oauth_root = $info['empOauthBaseUri'] ?? Null;
+        return true;
     }
 
     function set_gateway()
     {
+        $file = $this->gateway_cache_file();
+        clearstatcache(true, $file);
+        if (is_readable($file) && (time() - filemtime($file)) <= (24 * 60 * 60)
+            && $this->apply_gateway(json_decode(file_get_contents($file), true))) {
+            return;
+        }
+        if (time() - $this->gateway_failed_at < 60) {
+            return; # шлюз только что не ответил - не повторяем при каждом вызове API
+        }
         $response = $this->gateway_info();
-        $this->auth_base = $response->empUri ?? Null;
-        $this->api_devices_root = $response->thinq1Uri ?? Null;
-        $this->api_root = $response->thinq2Uri ?? Null;
-        $this->oauth_root = $response->uris->empOauthBaseUri ?? Null;
+        $info = array(
+            'empUri' => $response->empUri ?? Null,
+            'thinq1Uri' => $response->thinq1Uri ?? Null,
+            'thinq2Uri' => $response->thinq2Uri ?? Null,
+            'empOauthBaseUri' => $response->uris->empOauthBaseUri ?? Null,
+        );
+        if ($this->apply_gateway($info)) {
+            $this->write_file_atomic($file, json_encode($info));
+        } else {
+            $this->gateway_failed_at = time();
+            $this->log("Не удалось получить адреса сервисов LG (шлюз)");
+        }
     }
 
     function check_gateway()
@@ -281,7 +318,7 @@ class LGAPI
         if (
             !isset($this->auth_base)
             || !isset($this->api_root)
-            || !isset($this->oauth2_backend_url)
+            || !isset($this->api_devices_root)
             || !isset($this->oauth_root)
         ) {
             $this->set_gateway();
@@ -568,6 +605,9 @@ class LGAPI
 
     function set_api_property($property, $value)
     {
+        if (($property === 'country' || $property === 'language') && $this->$property !== $value) {
+            $this->auth_base = $this->api_root = $this->api_devices_root = $this->oauth_root = Null;
+        }
         $this->$property = $value;
     }
 
@@ -1116,6 +1156,8 @@ class LGAPI
         curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
         curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
         curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, false);
+        curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 10); # без таймаутов недоступный сервер подвешивал страницу и демон
+        curl_setopt($ch, CURLOPT_TIMEOUT, 30);
         $response = curl_exec($ch);
         curl_close($ch);
         return $response;

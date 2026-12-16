@@ -14,6 +14,7 @@ require DIR_MODULES . '/LGsmartthinq/LGAPI.php';
 class LGsmartthinq extends module
 {
     public $api;
+    private $help_cache_checked = array();
 
     /**
      * LGsmartthinq
@@ -105,6 +106,11 @@ class LGsmartthinq extends module
     function run()
     {
         global $session;
+        $page = $this->help_page_if_requested();
+        if ($page !== Null) {
+            $this->result = $page; # готовая вкладка без admin() и без шаблонизатора
+            return;
+        }
         $out = array();
         if ($this->action == 'admin') {
             $this->admin($out);
@@ -613,6 +619,58 @@ class LGsmartthinq extends module
     }
 
     /**
+     * Вкладка "Описание работы" отдаётся готовой строкой (LGHelp::page): справка собрана заранее демоном опроса, при
+     * открытии ничего не генерируется, не вызывается admin() (в нём сетевые запросы) и не работает шаблонизатор
+     * Majordomo, который на слабом железе сам по себе очень медленный на больших страницах. Если что-то не так
+     * (нет устройства, шаблона, исключение), возвращается Null и вкладку рисует обычный путь через шаблон.
+     */
+    function help_page_if_requested()
+    {
+        if ($this->view_mode != 'edit_lgsmarthinq_devices' || $this->tab != 'help' || !(int)$this->id) {
+            return Null;
+        }
+        try {
+            $rec = SQLSelectOne("SELECT * FROM lgsmarthinq_devices WHERE ID='" . (int)$this->id . "'");
+            if (empty($rec['ID'])) {
+                return Null;
+            }
+            require_once(__DIR__ . '/LGHelp.php');
+            $this->getConfig();
+            $started = microtime(true);
+            $builds = LGHelp::$builds;
+            $page = LGHelp::page($rec['ID'], (string)($rec['TITLE'] ?? ''), $this->get_device_property($rec['ID'], 'deviceType'),
+                $this->data_source ? $this->data_source : 'lgsmarthinq_devices');
+            $this->debug_log(sprintf("Описание работы device_id=%d: %s за %d мс", $rec['ID'],
+                LGHelp::$builds > $builds ? 'собрано (кеша не было)' : 'из кеша', (microtime(true) - $started) * 1000));
+            return $page;
+        } catch (Throwable $e) {
+            $this->debug_log("Описание работы: " . $e->getMessage());
+            return Null;
+        }
+    }
+
+    # Для демона опроса: справку для типа устройства собираем заранее, а не при открытии вкладки
+    function refresh_help_cache($device)
+    {
+        $type = (string)($device->deviceType ?? '');
+        if ($type === '' || (time() - ($this->help_cache_checked[$type] ?? 0)) < 300) {
+            return;
+        }
+        $this->help_cache_checked[$type] = time();
+        try {
+            require_once(__DIR__ . '/LGHelp.php');
+            $started = microtime(true);
+            $builds = LGHelp::$builds;
+            LGHelp::ensure_cache($type);
+            if (LGHelp::$builds > $builds) {
+                $this->debug_log(sprintf("Описание работы: кеш для типа %s собран за %d мс", $type, (microtime(true) - $started) * 1000));
+            }
+        } catch (Throwable $e) {
+            $this->debug_log("Описание работы: не удалось собрать кеш: " . $e->getMessage());
+        }
+    }
+
+    /**
      * Единственное место, откуда модуль пишет в лог (debmes) и в консоль. Без настройки "Режим отладки"
      * (API_DEBUG) не выводится ничего. В консоль - только из CLI (демон опроса), чтобы не портить страницы админки.
      */
@@ -675,6 +733,7 @@ class LGsmartthinq extends module
                 }
                 if ($device_id) {
                     $this->api->save_device_localization($device);
+                    $this->refresh_help_cache($device);
                     $prop = $this->device_props($device_id);
                     $snapshot = $device->snapshot ?? Null;
                     $prop_to_update = array();

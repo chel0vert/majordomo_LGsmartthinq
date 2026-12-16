@@ -97,6 +97,223 @@ test('start_smart_mode: данные берутся из ControlWifi по SmartM
     same(count($api->requests), 0, 'неизвестный режим ничего не отправляет');
 });
 
+# ------------------------------------------------------------ шлюз LG: не ходить за адресами перед каждым запросом
+
+function gateway_api($cleanup = true)
+{
+    if ($cleanup) {
+        gateway_cache_cleanup();
+    }
+    $api = new RealGatewayAPI('RU', 'ru-RU');
+    $api->routes['gateway-uri'] = array(gateway_reply());
+    $api->routes['rtiMon'] = array(array('returnCd' => '0000', 'workId' => 'W'));
+    $api->routes['rtiResult'] = array(array('returnCd' => '0000', 'workList' => array('returnData' => TestAPI::state_bytes(0, 0))));
+    $api->routes['rtiControl'] = array(array('returnCd' => '0000'));
+    return $api;
+}
+
+test('шлюз: на опрос и на start_wash уходит один запрос к шлюзу (а не по одному перед каждым вызовом API)', function () {
+    try {
+        $api = gateway_api();
+        $api->read_device_state(test_device());
+        same($api->gateway_requests(), 1, 'опрос: monitor start/result/stop - один запрос к шлюзу');
+        $api->read_device_state(test_device());
+        same($api->gateway_requests(), 1, 'повторный опрос в том же процессе - без запросов к шлюзу');
+
+        $module = test_module(gateway_api());
+        $id = test_seed_device();
+        $module->start_wash($id, 7);
+        same($module->api->gateway_requests(), 1, 'start_wash: один запрос к шлюзу (раньше было 11 из 22)');
+        check(count($module->api->requests) <= 14, 'всего запросов: ' . count($module->api->requests));
+    } finally {
+        gateway_cache_cleanup();
+    }
+});
+
+test('шлюз: суточный файловый кеш общий для процессов, учитывает страну и язык, устаревший обновляется', function () {
+    try {
+        $first = gateway_api();
+        $first->check_gateway();
+        same($first->gateway_requests(), 1, 'холодный кеш - запрос');
+        $files = glob(ROOT_DIR . '/modules/LGsmartthinq/LGAPI_gateway_*.json');
+        same(count($files), 1, 'файл кеша создан');
+        same(basename($files[0]), 'LGAPI_gateway_RU_ru-RU.json', 'ключ - страна и язык');
+
+        $second = gateway_api(false); # новый процесс (страница админки) при свежем кеше
+        $second->check_gateway();
+        same($second->gateway_requests(), 0, 'свежий кеш - открытие страницы без запроса к LG');
+        check(strpos($second->oauth_url(), 'https://emp/spx/login/signIn?') === 0, 'адреса применены из кеша: ' . $second->oauth_url());
+
+        $other = gateway_api(false);
+        $other->set_api_property('country', 'DE');
+        $other->set_api_property('language', 'de-DE');
+        $other->check_gateway();
+        same($other->gateway_requests(), 1, 'другая страна - свой запрос и свой файл');
+        same(count(glob(ROOT_DIR . '/modules/LGsmartthinq/LGAPI_gateway_*.json')), 2, 'два файла кеша');
+
+        $switch = gateway_api(false);
+        $switch->check_gateway();
+        $switch->set_api_property('country', 'DE');
+        $switch->set_api_property('language', 'de-DE');
+        $switch->check_gateway();
+        same($switch->gateway_requests(), 0, 'смена страны сбросила адреса и они взяты из кеша новой страны (файл уже есть)');
+
+        touch(ROOT_DIR . '/modules/LGsmartthinq/LGAPI_gateway_RU_ru-RU.json', time() - 2 * 86400);
+        $stale = gateway_api(false);
+        $stale->routes['gateway-uri'] = array(gateway_reply('https://t1/new'));
+        $stale->check_gateway();
+        same($stale->gateway_requests(), 1, 'устаревший кеш обновляется');
+        same(json_decode(file_get_contents(ROOT_DIR . '/modules/LGsmartthinq/LGAPI_gateway_RU_ru-RU.json'), true)['thinq1Uri'], 'https://t1/new', 'новые адреса записаны');
+    } finally {
+        gateway_cache_cleanup();
+    }
+});
+
+test('шлюз: при сбое две попытки, пауза до повторного обращения, битый ответ и кеш не принимаются', function () {
+    try {
+        $api = gateway_api();
+        $api->routes['gateway-uri'] = array(array('_raw' => array('resultCode' => '9999')));
+        $api->check_gateway();
+        same($api->gateway_requests(), 2, 'две попытки вместо десяти');
+        $api->check_gateway();
+        $api->read_device_state(test_device());
+        same($api->gateway_requests(), 2, 'следующие вызовы API не долбят недоступный шлюз (пауза 60 с)');
+        same(glob(ROOT_DIR . '/modules/LGsmartthinq/LGAPI_gateway_*.json'), array(), 'неудача не кешируется');
+
+        $api = gateway_api();
+        $api->routes['gateway-uri'] = array(array('_raw' => array('resultCode' => '0000', 'result' => array('empUri' => 'https://emp/'))));
+        $api->check_gateway();
+        same(glob(ROOT_DIR . '/modules/LGsmartthinq/LGAPI_gateway_*.json'), array(), 'ответ без адресов сервисов не кешируется');
+
+        file_put_contents(ROOT_DIR . '/modules/LGsmartthinq/LGAPI_gateway_RU_ru-RU.json', '{ мусор');
+        $api = gateway_api(false);
+        $api->check_gateway();
+        same($api->gateway_requests(), 1, 'битый файл кеша - идём в сеть');
+        check(is_array(json_decode(file_get_contents(ROOT_DIR . '/modules/LGsmartthinq/LGAPI_gateway_RU_ru-RU.json'), true)), 'и файл перезаписан корректно');
+    } finally {
+        gateway_cache_cleanup();
+    }
+});
+
+test('сеть: у curl есть таймауты (недоступный сервер не должен подвешивать страницу и демон)', function () {
+    $source = file_get_contents(ROOT_DIR . '/modules/LGsmartthinq/LGAPI.php');
+    foreach (array('http_request', 'http_get') as $function) {
+        $start = strpos($source, "function $function(");
+        $body = substr($source, $start, strpos($source, "\n    }\n", $start) - $start);
+        check(strpos($body, 'CURLOPT_TIMEOUT') !== false, "$function: нет CURLOPT_TIMEOUT");
+    }
+    check(strpos($source, 'CURLOPT_CONNECTTIMEOUT') !== false, 'нет CURLOPT_CONNECTTIMEOUT в http_request');
+});
+
+# ------------------------------------------------------------ вкладка "Описание работы": заранее собранный кеш, выдача без генерации
+
+function help_cache_files()
+{
+    return glob(ROOT_DIR . '/modules/LGsmartthinq/LGAPI_help_*.json');
+}
+
+test('справка: HTML собирается один раз на тип, дальше выдаётся из файла-кеша без разбора конфигурации', function () {
+    $before = LGHelp::$builds;
+    same(LGHelp::ensure_cache('201'), true, 'кеш создан');
+    same(LGHelp::$builds, $before + 1, 'одна сборка');
+    same(count(help_cache_files()), 1, 'файл кеша');
+    for ($i = 0; $i < 5; $i++) {
+        LGHelp::render_cached(7, '201');
+        LGHelp::page(7, 'Стиралка', '201');
+        LGHelp::course_options('201');
+        LGHelp::has_smart_mode('201');
+        LGHelp::ensure_cache('201');
+    }
+    same(LGHelp::$builds, $before + 1, 'при свежем кеше ничего не пересобирается (ни render_cached, ни page, ни карточка)');
+    same(LGHelp::render_cached(7, '201'), LGHelp::render(7, '201'), 'кеш даёт тот же HTML, что и прямая сборка');
+    same(LGHelp::ensure_cache('12345'), false, 'для неизвестного типа кеша нет');
+    same(LGHelp::ensure_cache('../x'), false, 'небезопасный тип');
+    same(count(help_cache_files()), 1, 'лишних файлов нет');
+});
+
+test('справка: кеш пересобирается, когда источник новее (пакет локализации) или файл повреждён', function () {
+    LGHelp::ensure_cache('201');
+    $cache = ROOT_DIR . '/modules/LGsmartthinq/LGAPI_help_201.json';
+    touch($cache, time() - 3 * 86400); # кеш старше конфигурации и словаря
+    $before = LGHelp::$builds;
+    LGHelp::ensure_cache('201');
+    same(LGHelp::$builds, $before + 1, 'устаревший по времени кеш пересобран');
+    LGHelp::ensure_cache('201');
+    same(LGHelp::$builds, $before + 1, 'и снова считается свежим');
+
+    $pack = ROOT_DIR . '/modules/LGsmartthinq/LGAPI_localization_201.json';
+    check(!file_exists($pack), 'локального пакета в репозитории быть не должно');
+    sleep(1); # mtime файлов - секунды
+    file_put_contents($pack, json_encode(array('_language' => 'ru-RU', 'pack' => array('@WM_WW_FL_TITAN2_COURSE_MIX_W' => 'Микс из нового пакета')), JSON_UNESCAPED_UNICODE));
+    try {
+        check(strpos(LGHelp::render_cached(7, '201'), 'Микс из нового пакета') !== false, 'новый пакет локализации сразу попал в справку');
+        same(LGHelp::$builds, $before + 2, 'сборка по факту появления более нового пакета');
+    } finally {
+        unlink($pack);
+    }
+    file_put_contents($cache, '{ мусор');
+    $builds = LGHelp::$builds;
+    check(strpos(LGHelp::render_cached(7, '201'), '>7 — Смешанные ткани<') !== false, 'после порчи файла справка собирается заново');
+    same(LGHelp::$builds, $builds + 1, 'и кеш восстановлен');
+    check(is_array(json_decode(file_get_contents($cache), true)), 'файл кеша снова корректен');
+});
+
+test('справка: страница целиком (заголовок, вкладки, общая часть, справка) без шаблонизатора', function () {
+    $page = LGHelp::page(7, 'Стиралка <b>', '201');
+    check(strpos($page, '<h4>Стиралка &lt;b&gt;</h4>') === 0, 'заголовок с экранированием');
+    check(strpos($page, 'tab=help">Описание работы</a></li></ul>') !== false && strpos($page, '<li class="active"><a href="?data_source=lgsmarthinq_devices&amp;view_mode=edit_lgsmarthinq_devices&amp;id=7&amp;tab=help"') !== false, 'вкладки карточки, активна "Описание работы"');
+    check(strpos($page, 'ID этого устройства') !== false && strpos($page, '<b>&laquo;7&raquo;</b>') !== false, 'общая часть шаблона с id устройства');
+    check(strpos($page, '>7 — Смешанные ткани<') !== false, 'справка по модели');
+    check(strpos($page, 'start_wash&quot;, array(7, 1)') !== false, 'id устройства в примерах вызова');
+    check(strpos($page, LGHelp::TOKEN) === false, 'служебный токен id не остался');
+    check(strpos($page, '[#') === false && strpos($page, '<#') === false, 'не осталось тегов шаблонизатора');
+    check(strpos(LGHelp::page(7, '', '12345'), 'нет корректного файла') !== false, 'нет конфигурации - предупреждение внутри страницы');
+});
+
+test('вкладка: run() отдаёт готовую справку без admin() (нет запросов к LG) и без шаблонизатора', function () {
+    LGHelp::ensure_cache('201'); # как после цикла демона
+    $module = test_module();
+    $id = test_seed_device(array(), array('TITLE' => 'Моя стиралка'));
+    $module->view_mode = 'edit_lgsmarthinq_devices';
+    $module->tab = 'help';
+    $module->id = (string)$id;
+    $builds = LGHelp::$builds;
+    $module->run(); # без обхода это упало бы на отсутствующем классе parser
+    check(strpos($module->result, 'Моя стиралка') !== false && strpos($module->result, '>7 — Смешанные ткани<') !== false, 'в результате вкладка целиком');
+    same(count($module->api->requests), 0, 'ни одного запроса к LG: admin() и check_gateway не вызывались');
+    same(LGHelp::$builds, $builds, 'справка не собиралась при открытии вкладки');
+
+    foreach (array(array('', (string)$id), array('help', '99999'), array('data', (string)$id), array('help', '')) as $case) {
+        $module->tab = $case[0];
+        $module->id = $case[1];
+        same($module->help_page_if_requested(), null, "tab='{$case[0]}', id='{$case[1]}': обычный путь через шаблон");
+    }
+});
+
+test('демон: справка собирается заранее в processCycle (один раз на тип), а не при открытии вкладки', function () {
+    $api = new CycleAPI('RU', 'ru-RU');
+    monitor_ok($api, 6, 0);
+    $api->listed = array(api_device('A'), api_device('B'));
+    $module = test_module($api, true);
+    $builds = LGHelp::$builds;
+    $module->processCycle();
+    same(LGHelp::$builds, $builds + 1, 'два устройства одного типа - одна сборка');
+    same(count(help_cache_files()), 1, 'файл кеша создан демоном');
+    $module->processCycle();
+    same(LGHelp::$builds, $builds + 1, 'следующие циклы не пересобирают');
+    check(strpos(implode("\n", $GLOBALS['TEST_LOG']), 'кеш для типа 201 собран за') !== false, 'в режиме отладки сборка записана в лог');
+
+    $unknown = test_device(array('deviceType' => '12345', 'deviceId' => 'Z', 'deviceState' => 'D'));
+    $module = test_module($api);
+    $module->refresh_help_cache($unknown); # нет конфигурации для типа: тихо, без исключений
+    same(count(help_cache_files()), 1, 'для неизвестного типа ничего не создаётся');
+});
+
+test('справка: файлы кеша не попадают в git', function () {
+    $ignore = file_get_contents(ROOT_DIR . '/.gitignore');
+    check(strpos($ignore, 'modules/LGsmartthinq/LGAPI_help_*.json') !== false, 'LGAPI_help_*.json в .gitignore');
+});
+
 # ------------------------------------------------------------ разбор данных мониторинга
 
 function decode_bytes($api, $set)
@@ -1054,6 +1271,16 @@ test('карточка: кнопки управления не сохраняю�
 
 # ------------------------------------------------------------ прогон
 
+# файлы-кеши, которые код модуля создаёт рядом с собой (справка, шлюз LG): не должны переживать тест и попадать в репозиторий
+function cleanup_module_caches()
+{
+    foreach (array('LGAPI_help_*.json*', 'LGAPI_gateway_*.json*') as $pattern) {
+        foreach (glob(ROOT_DIR . '/modules/LGsmartthinq/' . $pattern) as $leftover) {
+            unlink($leftover);
+        }
+    }
+}
+
 $filter = $argv[1] ?? '';
 $failed = 0;
 $run = 0;
@@ -1063,6 +1290,7 @@ foreach ($TESTS as $name => $fn) {
     }
     $run++;
     $GLOBALS['TEST_LOG'] = array();
+    cleanup_module_caches();
     try {
         $fn();
         echo "PASS  $name\n";
@@ -1071,5 +1299,6 @@ foreach ($TESTS as $name => $fn) {
         echo "FAIL  $name\n    " . str_replace("\n", "\n    ", $e->getMessage()) . "\n    (" . basename($e->getFile()) . ':' . $e->getLine() . ")\n";
     }
 }
+cleanup_module_caches();
 echo "\n$run тест(ов), провалено: $failed\n";
 exit($failed ? 1 : 0);

@@ -160,7 +160,7 @@ if ($this->tab == 'data') {
 }
 if ($this->tab == 'help' && $rec['ID']) {
     require_once(__DIR__ . '/LGHelp.php');
-    $out['HELP_HTML'] = LGHelp::render($rec['ID'], $this->get_device_property($rec['ID'], 'deviceType'));
+    $out['HELP_HTML'] = LGHelp::render_cached($rec['ID'], $this->get_device_property($rec['ID'], 'deviceType'));
 }
 if (is_array($rec)) {
     foreach ($rec as $k => $v) {
