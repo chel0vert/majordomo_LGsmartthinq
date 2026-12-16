@@ -148,9 +148,8 @@ class LGHelp
 
     static function load($type, &$source)
     {
-        $root = dirname(dirname(__DIR__));
         $files = array(
-            'docs/LGAPI_configuration_' . $type . '.json' => $root . '/docs/LGAPI_configuration_' . $type . '.json',
+            'modules/LGsmartthinq/docs/LGAPI_configuration_' . $type . '.json' => __DIR__ . '/docs/LGAPI_configuration_' . $type . '.json',
             'modules/LGsmartthinq/LGAPI_configuration_' . $type . '.json' => __DIR__ . '/LGAPI_configuration_' . $type . '.json',
         );
         foreach ($files as $title => $file) {
@@ -181,7 +180,7 @@ class LGHelp
                 . '<code>scripts/cycle_LGsmartthinq.php</code>.</div>';
         }
         return '<div class="alert alert-warning">Для типа устройства <code>' . self::esc($type) . '</code> нет корректного файла '
-            . '<code>LGAPI_configuration_' . self::esc($type) . '.json</code> ни в <code>docs/</code>, ни в '
+            . '<code>LGAPI_configuration_' . self::esc($type) . '.json</code> ни в <code>modules/LGsmartthinq/docs/</code>, ни в '
             . '<code>modules/LGsmartthinq/</code> (во второй каталог модуль кладёт его сам после первого '
             . 'обращения к устройству).</div>';
     }
@@ -225,10 +224,10 @@ class LGHelp
         return __DIR__ . '/LGAPI_help_' . $type . '.json';
     }
 
-    # Путь к конфигурации модели, из которой строится справка (docs/ приоритетнее), или null
+    # Путь к конфигурации модели, из которой строится справка (docs/ рядом с модулем приоритетнее), или null
     static function config_path($type)
     {
-        foreach (array(dirname(dirname(__DIR__)) . '/docs/LGAPI_configuration_' . $type . '.json',
+        foreach (array(__DIR__ . '/docs/LGAPI_configuration_' . $type . '.json',
                      __DIR__ . '/LGAPI_configuration_' . $type . '.json') as $file) {
             if (is_readable($file)) {
                 return $file;

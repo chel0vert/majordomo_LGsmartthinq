@@ -1,5 +1,5 @@
 {
- "_comment": "Русские подписи для вкладки \"Описание работы\". keys: ключи локализации LG (@WM_...). Тексты из официальных пакетов LG (docs/MP_WM_WTWS3_LANG_RU-WW_VER_5.2.json и docs/LGAPI_localization_201.json, ru-RU; ключи в lg_keys) имеют приоритет, остальное - перевод по смыслу (не официальный). overrides: ключи, где свой текст важнее текста LG (даже из сохранённого пакета). params: имена параметров, флагов и полей опроса.",
+ "_comment": "Русские подписи для вкладки \"Описание работы\". keys: ключи локализации LG (@WM_...). Тексты из официальных пакетов LG (modules/LGsmartthinq/docs/MP_WM_WTWS3_LANG_RU-WW_VER_5.2.json и modules/LGsmartthinq/docs/LGAPI_localization_201.json, ru-RU; ключи в lg_keys) имеют приоритет, остальное - перевод по смыслу (не официальный). overrides: ключи, где свой текст важнее текста LG (даже из сохранённого пакета). params: имена параметров, флагов и полей опроса.",
  "lg_keys": [
   "@WM_COURSE_CATEGORY_FABRIC_CARE_W",
   "@WM_COURSE_CATEGORY_HOME_FAMILY_W",

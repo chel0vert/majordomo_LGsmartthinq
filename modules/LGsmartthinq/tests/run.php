@@ -1,5 +1,5 @@
 <?php
-# Запуск: php tests/run.php [подстрока имени теста]
+# Запуск: php modules/LGsmartthinq/tests/run.php [подстрока имени теста]
 # Без зависимостей (PHPUnit не нужен). Любое предупреждение/deprecated PHP считается падением теста.
 
 require __DIR__ . '/bootstrap.php';
@@ -396,7 +396,7 @@ test('lgedm_post: успех сбрасывает ошибку, 0106 запом�
 test('get_device_configuration: скачивание, суточный кеш, устаревший файл при сбое', function () {
     $file = ROOT_DIR . '/modules/LGsmartthinq/LGAPI_configuration_9991.json';
     @unlink($file);
-    $content = file_get_contents(ROOT_DIR . '/docs/LGAPI_configuration_201.json');
+    $content = file_get_contents(MODULE_DIR . '/docs/LGAPI_configuration_201.json');
     $dev = test_device(array('deviceType' => '9991', 'modelJsonUrl' => 'https://x/model.json'));
     try {
         $api = new TestAPI('RU', 'ru-RU');
