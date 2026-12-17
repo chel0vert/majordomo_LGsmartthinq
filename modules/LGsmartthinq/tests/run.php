@@ -366,10 +366,25 @@ test('lgedm_post: 0009 и 0011 не повторяются, обычная ош�
         check(strlen($api->get_last_error_message()) > 10, "$code: есть описание");
     }
     $api = new TestAPI('RU', 'ru-RU');
-    $api->routes['rtiControl'] = array(array('returnCd' => '9999'));
+    $api->routes['rtiControl'] = array(array('returnCd' => '0777'));
     $api->lgedm_post('https://x/rti/rtiControl', array(), null, 'lgedmRoot');
     same(count($api->requests_to('rtiControl')), 10, 'неизвестный код - 10 попыток');
     same($api->get_last_error_message(), 'неизвестный код ответа LG API', 'описание неизвестного кода');
+});
+
+test('команды управления не повторяются после 0111/9999 (повтор = лишняя команда машинке и двойной сигнал)', function () {
+    foreach (array(array('returnCd' => '0111'), array('_raw' => '<lgedmRoot><returnCd>9999</returnCd></lgedmRoot>'), array('returnCd' => '0100')) as $reply) {
+        $api = new TestAPI('RU', 'ru-RU');
+        $api->routes['rtiMon'] = array(array('returnCd' => '0000', 'workId' => 'W'));
+        $api->routes['rtiControl'] = array($reply);
+        $api->start_command(test_device(), 'Control', 'Operation', 'Stop', null);
+        same(count($api->requests_to('rtiControl')), 1, 'Stop отправлен один раз: ' . json_encode($reply));
+    }
+    $api = new TestAPI('RU', 'ru-RU');
+    $api->routes['rtiMon'] = array(array('returnCd' => '0000', 'workId' => 'W'));
+    $api->routes['rtiControl'] = array(array('returnCd' => '0111'));
+    $result = $api->send_command(test_device(), 'Control', 'Operation', 'Stop');
+    same($result->returnCd ?? null, '0111', '0111: команда доставлена, ответ возвращается (не Null)');
 });
 
 test('lgedm_post: успех сбрасывает ошибку, 0106 запоминается, ответ без кодов не даёт warning', function () {
@@ -766,6 +781,106 @@ test('pause_wash / resume_wash: пауза = Stop, продолжение = Star
     same(control_calls($module->api)[0][1], array(0, 3, 7, 4, 1, 0, 4, 30, 0, 64, 130, 0, 75, 0), 'умный курс и отложенное время копируются как есть, Option2 131 -> 130');
 });
 
+test('stop_wash / pause_wash: как в приложении (защита от детей, будим из Standby), результат сверяется по State', function () {
+    $module = test_module(null, true);
+    $id = test_seed_device();
+    paused_monitor($module->api, array(0 => 6, 15 => 0x42)); # идёт стирка, удалённое управление включено
+    $module->stop_wash($id);
+    same(control_calls($module->api), array(array('Stop', null)), 'stop_wash шлёт OperationStop');
+    check(strpos(implode("\n", $GLOBALS['TEST_LOG']), 'State не изменился') !== false, 'State остался прежним - это видно в логе');
+
+    $module = test_module(null, true);
+    $id = test_seed_device();
+    paused_monitor($module->api, array(0 => 6, 15 => 0x42, 27 => 1));
+    $module->stop_wash($id);
+    same(array_column(control_calls($module->api), 0), array('WakeUp', 'Stop'), 'из Standby сначала WakeUp, потом Stop');
+
+    $module = test_module();
+    $id = test_seed_device(array('ChildLock' => '@CP_ON_EN_W'));
+    $module->stop_wash($id);
+    same(count($module->api->requests), 0, 'защита от детей: Stop не отправляется (как в приложении)');
+});
+
+test('stop_wash: подробный лог для разбора (состояние до/после, отправка и ответ LG), без токенов', function () {
+    $module = test_module(null, true);
+    $module->config['API_ACCESS_TOKEN'] = 'SECRET-ACCESS-TOKEN';
+    $id = test_seed_device();
+    paused_monitor($module->api, array(0 => 6, 15 => 0x42)); # идёт стирка, удалённое управление включено
+    $module->api->routes['rtiControl'] = array(array('returnCd' => '0000', 'returnMsg' => 'OK', 'workId' => 'W', 'format' => 'B64'));
+    $module->stop_wash($id);
+    $log = implode("\n", $GLOBALS['TEST_LOG']);
+    foreach (array('stop_wash: старт', 'состояние до команды: State=', 'bytes=', 'rtiControl Control/Operation/Stop -> отправка', 'rtiControl Control/Operation/Stop -> returnCd=0000', 'wait_state_change: опрос 1/5', 'итог', 'State не изменился') as $needle) {
+        check(strpos($log, $needle) !== false, "в логе есть: $needle");
+    }
+    check(strpos($log, 'SECRET-ACCESS-TOKEN') === false, 'токена в логе нет');
+    check(strpos($log, 'rtiControl Control/Operation/Stop -> тело запроса: {"cmd":"Control","cmdOpt":"Operation","value":"Stop","deviceId":"DEV1","workId":"') !== false, 'в логе тело запроса Stop');
+
+    $module = test_module(null, true);
+    $id = test_seed_device();
+    paused_monitor($module->api, array(0 => 2, 15 => 0x42));
+    $module->api->routes['rtiControl'] = array(array('returnCd' => '0000'));
+    $module->resume_wash($id);
+    $log = implode("\n", $GLOBALS['TEST_LOG']);
+    check(strpos($log, 'rtiControl Control/Operation/Start -> тело запроса: {') !== false, 'в логе тело запроса Start');
+    check(strpos($log, 'data: hex=0703070401000000004042000000 (Course=7 Wash=3 SpinSpeed=7 WaterTemp=4 RinseOption=1 #5=0 Reserve_Time_H=0 Reserve_Time_M=0 LoadItem=0 Option1=64[PreWash] Option2=66[RemoteStart,DoorLock] #11=0 SmartCourse=0 #13=0)') !== false, 'data Start раскрыта по именам слотов и битам Option1/Option2');
+    check(strpos($log, 'состояние до команды: State=') !== false && strpos($log, 'Option2=66[RemoteStart,DoorLock]') !== false, 'в строке состояния Option2 расшифрован по битам');
+
+    $module = test_module(null, true);
+    $id = test_seed_device();
+    $module->api->routes['rtiMon'] = array(array('returnCd' => '0106'));
+    $module->stop_wash($id);
+    $log = implode("\n", $GLOBALS['TEST_LOG']);
+    check(strpos($log, 'состояние до команды не прочитано, код LG: 0106') !== false, 'причина: код 0106');
+    check(strpos($log, 'мониторинг не запустился (код 0106), команда не отправлена') !== false, 'Stop не отправлен из-за мониторинга');
+    check(strpos($log, 'команда до машинки не дошла') !== false, 'итог в логе');
+});
+
+test('stop_wash: при выключенном RemoteStart Stop всё равно уходит, но выставляется предупреждение для карточки', function () {
+    $module = test_module(null, true);
+    $id = test_seed_device();
+    paused_monitor($module->api, array(0 => 7, 15 => 0x40)); # идёт полоскание, удалённый запуск на панели выключен
+    $module->stop_wash($id);
+    same(array_column(control_calls($module->api), 0), array('Stop'), 'только Stop: Start с RemoteStart=1 удалённое управление не включает (проверено на машинке)');
+    same($module->wash_warning, 'remote_off', 'предупреждение выставлено');
+    check(strpos(implode("\n", $GLOBALS['TEST_LOG']), 'удалённый запуск') !== false, 'в логе причина');
+
+    foreach (array('RemoteStart включён' => array(0 => 7, 15 => 0x42), 'пауза' => array(0 => 2, 15 => 0x40)) as $why => $override) {
+        $module = test_module();
+        $id = test_seed_device();
+        paused_monitor($module->api, $override);
+        $module->stop_wash($id);
+        same($module->wash_warning, null, "$why: предупреждения нет");
+    }
+});
+
+test('stop_wash: Stop уходит без data (опыт с data от Start результата не дал)', function () {
+    $module = test_module();
+    $id = test_seed_device();
+    paused_monitor($module->api, array(0 => 7, 15 => 0x40));
+    $module->stop_wash($id);
+    same(control_calls($module->api), array(array('Stop', null)), 'только Stop, data нет');
+});
+
+test('карточка устройства: команды вызываются без загруженных настроек, лог отладки всё равно пишется', function () {
+    foreach (array('stop_wash', 'pause_wash') as $method) {
+        $module = test_module(null, true);
+        $module->stored_config = $module->config;
+        $module->config = array();
+        $id = test_seed_device();
+        monitor_ok($module->api, 6, 0);
+        $module->$method($id);
+        check(strpos(implode("\n", $GLOBALS['TEST_LOG']), "$method: старт") !== false, "$method: лог есть при пустом config на входе");
+    }
+    $GLOBALS['TEST_LOG'] = array();
+    $module = test_module(null, false);
+    $module->stored_config = $module->config;
+    $module->config = array();
+    $id = test_seed_device();
+    monitor_ok($module->api, 6, 0);
+    $module->stop_wash($id);
+    same(count($GLOBALS['TEST_LOG']), 0, 'отладка выключена в настройках - лога нет');
+});
+
 test('resume_wash: не на паузе, нет данных, ChildLock - ничего не отправляется', function () {
     foreach (array(6 => 'идёт стирка', 1 => 'начальное состояние', 0 => 'выключена') as $state => $why) {
         $module = test_module(null, true);
@@ -893,7 +1008,7 @@ test('processCycle: пропавшее из аккаунта устройств�
     monitor_ok($api, 6, 0);
     $api->listed = array(api_device('A'));
     $module = test_module($api);
-    $old = test_seed_device(array(), array('DEVICE_ID' => 'OLD', 'TITLE' => 'Старая'));
+    $old = test_seed_device(array('deviceType' => '9999'), array('DEVICE_ID' => 'OLD', 'TITLE' => 'Старая')); # другого типа, чем A: не слияние
     $module->processCycle();
     $module->processCycle();
     same(db_value($old, 'MissingCount'), '2', 'после 2 опросов - счётчик 2');
@@ -910,6 +1025,328 @@ test('processCycle: пропавшее из аккаунта устройств�
     $before = db_value($old, 'MissingCount');
     $module->processCycle();
     same(db_value($old, 'MissingCount'), $before, 'пустой список (сбой API) ничего не помечает');
+});
+
+test('processCycle: перепривязанное в ThinQ устройство (новый deviceId) забирает привязки старой записи, дубль удаляется', function () {
+    $api = new CycleAPI('RU', 'ru-RU');
+    monitor_ok($api, 6, 0);
+    $api->listed = array(api_device('NEW'));
+    $module = test_module($api, true);
+    $old = test_seed_device(array(), array('DEVICE_ID' => 'OLD', 'TITLE' => 'Стиралка', 'LINKED_OBJECT' => 'washer'));
+    SQLInsert('lgsmarthinq_values', array('TITLE' => 'command', 'VALUE' => '', 'DEVICE_ID' => $old, 'LINKED_OBJECT' => 'washer', 'LINKED_PROPERTY' => 'command'));
+    for ($i = 0; $i < 3; $i++) {
+        $module->processCycle();
+        same(count(SQLSelect("SELECT * FROM lgsmarthinq_devices")), $i < 2 ? 2 : 1, "опрос " . ($i + 1) . ($i < 2 ? ': пока две записи (старая ещё не считается пропавшей)' : ': дубль слит'));
+    }
+    $rows = SQLSelect("SELECT * FROM lgsmarthinq_devices");
+    same($rows[0]['ID'], $old, 'осталась старая запись (на неё ссылаются сценарии)');
+    same($rows[0]['DEVICE_ID'], 'NEW', 'с новым deviceId');
+    same($rows[0]['LINKED_OBJECT'], 'washer', 'привязка устройства сохранена');
+    same(db_value($old, 'deviceId'), 'NEW', 'значение deviceId обновлено');
+    same(db_value($old, 'MissingCount'), '0', 'счётчик пропаж сброшен');
+    $command = SQLSelectOne("SELECT * FROM lgsmarthinq_values WHERE DEVICE_ID='$old' AND TITLE='command'");
+    same($command['LINKED_OBJECT'], 'washer', 'привязанное свойство command на месте');
+    same(count(SQLSelect("SELECT * FROM lgsmarthinq_values WHERE DEVICE_ID='2'")), 0, 'значения дубля удалены');
+    check(strpos(implode("\n", $GLOBALS['TEST_LOG']), 'перепривязано в ThinQ') !== false, 'в логе есть');
+    $api->listed = array(api_device('NEW'));
+    $module->processCycle();
+    same(count(SQLSelect("SELECT * FROM lgsmarthinq_devices")), 1, 'следующий опрос: запись одна, без новых дублей');
+});
+
+test('слияние перепривязанных устройств: неоднозначные случаи не трогаем', function () {
+    # 1. у новой записи есть привязки - это уже настроенное устройство
+    $api = new CycleAPI('RU', 'ru-RU');
+    monitor_ok($api, 6, 0);
+    $api->listed = array(api_device('NEW'));
+    $module = test_module($api);
+    test_seed_device(array(), array('DEVICE_ID' => 'OLD'));
+    test_seed_device(array('deviceId' => 'NEW'), array('DEVICE_ID' => 'NEW', 'LINKED_OBJECT' => 'washer2'));
+    for ($i = 0; $i < 4; $i++) {
+        $module->processCycle();
+    }
+    same(count(SQLSelect("SELECT * FROM lgsmarthinq_devices")), 2, 'новая запись с привязкой: не сливаем');
+
+    # 2. две пропавшие записи того же типа - непонятно, какая из них заменена
+    $api = new CycleAPI('RU', 'ru-RU');
+    monitor_ok($api, 6, 0);
+    $api->listed = array(api_device('NEW'));
+    $module = test_module($api);
+    test_seed_device(array(), array('DEVICE_ID' => 'OLD1'));
+    test_seed_device(array('deviceId' => 'OLD2'), array('DEVICE_ID' => 'OLD2'));
+    for ($i = 0; $i < 4; $i++) {
+        $module->processCycle();
+    }
+    same(count(SQLSelect("SELECT * FROM lgsmarthinq_devices")), 3, 'две пропавшие: не сливаем');
+});
+
+# ------------------------------------------------------------ scripts/thinq_connect.php (официальный ThinQ Connect API по PAT)
+
+require_once ROOT_DIR . '/scripts/thinq_connect.php';
+
+# Подставной HTTP: $routes - 'METHOD /путь' => array(код, тело); все запросы пишутся в $log
+function thinq_fake_http(&$log, $routes)
+{
+    return function ($method, $url, $headers, $body, $timeout) use (&$log, $routes) {
+        $log[] = array('method' => $method, 'url' => $url, 'headers' => $headers, 'body' => $body);
+        $key = $method . ' ' . parse_url($url, PHP_URL_PATH);
+        $host = parse_url($url, PHP_URL_HOST);
+        $reply = $routes["$host $key"] ?? $routes[$key] ?? array(404, '{}');
+        return array($reply[0], $reply[1], $reply[2] ?? null);
+    };
+}
+
+test('thinq_connect: x-message-id 22 символа url-safe base64, заголовки по openapi.json', function () {
+    $id = thinq_message_id();
+    check(preg_match('~^[A-Za-z0-9_-]{22}$~', $id) === 1, "x-message-id: $id");
+    check(thinq_message_id() !== $id, 'каждый раз новый');
+    $headers = thinq_headers('PAT123', 'ru', 'cid', true);
+    same($headers['Authorization'], 'Bearer PAT123', 'токен в Authorization');
+    same($headers['x-country'], 'RU', 'страна в верхнем регистре');
+    same($headers['x-api-key'], 'v6GFvkweNo7DK7yD3ylIZ9w52aKBU0eJ7wLXkSR3', 'фиксированный ключ из openapi.json');
+    same($headers['x-conditional-control'], 'true', 'условное управление');
+    check(!isset(thinq_headers(null, 'RU', 'cid')['Authorization']), 'без токена Authorization нет (GET /route)');
+    check(!isset(thinq_headers('PAT', 'RU', 'cid')['x-conditional-control']), 'по умолчанию безусловное');
+});
+
+test('thinq_connect: devices - адрес берётся из /route, потом GET /devices с токеном', function () {
+    $log = array();
+    $http = thinq_fake_http($log, array(
+        'GET /route' => array(200, json_encode(array('response' => array('apiServer' => 'https://api-eic.lgthinq.com')))),
+        'GET /devices' => array(200, json_encode(array('response' => array(
+            array('deviceId' => 'D1', 'deviceInfo' => array('deviceType' => 'DEVICE_WASHER', 'modelName' => 'WTWS3', 'alias' => 'Стиралка')),
+        )))),
+    ));
+    list($code, $out, $err) = thinq_run(array('t', 'devices', '--country=ru'), array('THINQ_PAT' => 'SECRET-PAT'), $http);
+    same($code, 0, 'успех');
+    check(strpos($out, "D1\tDEVICE_WASHER\tWTWS3\tСтиралка") !== false, 'строка устройства в таблице');
+    same($log[0]['url'], 'https://api-kic.lgthinq.com/route', 'сначала /route');
+    check(!isset($log[0]['headers']['Authorization']), '/route без токена');
+    same($log[count($log) - 1]['url'], 'https://api-eic.lgthinq.com/devices', 'GET /devices уходит на apiServer из ответа /route');
+});
+
+test('thinq_connect: адрес API из /route применяется к следующим запросам', function () {
+    $log = array();
+    $http = thinq_fake_http($log, array(
+        'GET /route' => array(200, json_encode(array('response' => array('apiServer' => 'https://api-eic.lgthinq.com/')))),
+        'GET /devices' => array(200, json_encode(array('response' => array()))),
+    ));
+    list($code) = thinq_run(array('t', 'devices', '--country=RU'), array('THINQ_PAT' => 'P'), $http);
+    same($code, 0, 'успех');
+    same($log[1]['url'], 'https://api-eic.lgthinq.com/devices', 'устройства запрашиваются у apiServer из /route (слэш в конце убран)');
+    same($log[1]['headers']['Authorization'], 'Bearer P', 'с токеном');
+    $log = array();
+    list($code) = thinq_run(array('t', 'devices', '--country=RU', '--base-url=https://api-aic.lgthinq.com'), array('THINQ_PAT' => 'P'), thinq_fake_http($log, array('GET /devices' => array(200, '{"response":[]}'))));
+    same(array_column($log, 'url'), array('https://api-aic.lgthinq.com/devices'), '--base-url: /route не вызывается');
+});
+
+test('thinq_connect: команды стиральной машины и произвольная control', function () {
+    $routes = array('POST /devices/D1/control' => array(200, '{"response":{}}'));
+    foreach (array('start' => 'START', 'stop' => 'STOP', 'power-off' => 'POWER_OFF', 'wake-up' => 'WAKE_UP') as $command => $mode) {
+        $log = array();
+        list($code, $out) = thinq_run(array('t', $command, 'D1', '--country=RU', '--base-url=https://x.test', '--conditional'), array('THINQ_PAT' => 'P'), thinq_fake_http($log, $routes));
+        same($code, 0, "$command: успех");
+        same(json_decode($log[0]['body'], true), array('location' => array('locationName' => 'MAIN'), 'operation' => array('washerOperationMode' => $mode)), "$command: тело по openapi.json");
+        same($log[0]['headers']['x-conditional-control'], 'true', "$command: x-conditional-control");
+        same($log[0]['method'] . ' ' . $log[0]['url'], 'POST https://x.test/devices/D1/control', "$command: POST /devices/{id}/control");
+    }
+    $log = array();
+    list($code) = thinq_run(array('t', 'control', 'D1', '{"timer":{"relativeHourToStart":3}}', '--country=RU', '--base-url=https://x.test'), array('THINQ_PAT' => 'P'), thinq_fake_http($log, $routes));
+    same(json_decode($log[0]['body'], true), array('timer' => array('relativeHourToStart' => 3)), 'произвольная команда уходит как есть');
+    check(!isset($log[0]['headers']['x-conditional-control']), 'без --conditional заголовка нет');
+    $log = array();
+    thinq_run(array('t', 'stop', 'D1', '--country=RU', '--base-url=https://x.test', '--location=SUB'), array('THINQ_PAT' => 'P'), thinq_fake_http($log, $routes));
+    same(json_decode($log[0]['body'], true)['location']['locationName'], 'SUB', '--location');
+});
+
+test('thinq_connect: ошибки - неверные параметры, ответы 401, сбой /route; токен нигде не печатается', function () {
+    $log = array();
+    $http = thinq_fake_http($log, array());
+    list($code) = thinq_run(array('t', 'devices'), array('THINQ_PAT' => 'P'), $http);
+    same($code, 64, 'нет страны');
+    list($code, $out, $err) = thinq_run(array('t', 'devices', '--country=RU', '--base-url=https://x.test'), array(), $http);
+    same($code, 64, 'нет токена');
+    list($code) = thinq_run(array('t', 'stop', '--country=RU', '--base-url=https://x.test'), array('THINQ_PAT' => 'P'), $http);
+    same($code, 64, 'нет deviceId');
+    list($code) = thinq_run(array('t', 'control', 'D1', 'не json', '--country=RU', '--base-url=https://x.test'), array('THINQ_PAT' => 'P'), $http);
+    same($code, 64, 'тело control не JSON');
+    list($code) = thinq_run(array('t', 'бред'), array(), $http);
+    same($code, 64, 'неизвестная команда');
+    check(count($log) === 0, 'при неверных параметрах запросов нет');
+
+    $log = array();
+    $http = thinq_fake_http($log, array('GET /devices' => array(401, '{"error":{"code":"1101","message":"Not authorized"}}')));
+    list($code, $out, $err) = thinq_run(array('t', 'devices', '--country=RU', '--base-url=https://x.test'), array('THINQ_PAT' => 'SECRET-PAT'), $http);
+    same($code, 1, '401 -> код 1');
+    check(strpos($err, '401') !== false && strpos($err, 'Not authorized') !== false, 'в сообщении код и ошибка LG');
+    check(strpos($out . $err, 'SECRET-PAT') === false, 'токена в выводе нет');
+
+    $log = array();
+    $http = thinq_fake_http($log, array('GET /route' => array(400, '{}')));
+    list($code, $out, $err) = thinq_run(array('t', 'devices', '--country=RU'), array('THINQ_PAT' => 'P'), $http);
+    same($code, 1, 'ни один шлюз не дал адрес -> код 1');
+    same(count($log), 3, 'опрошены все три региональных шлюза');
+    check(strpos($err, '--base-url') !== false, 'подсказка про --base-url');
+});
+
+# Пара сокетов: $server - "брокер" (в него заранее кладём ответы), $client - то, что получает thinq_mqtt_listen
+function mqtt_pair()
+{
+    $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+    return array($pair[0], $pair[1]);
+}
+
+function mqtt_publish_packet($topic, $payload, $qos = 0, $packet_id = 7)
+{
+    return mqtt_packet(0x30 | ($qos << 1), mqtt_string($topic) . ($qos ? pack('n', $packet_id) : '') . $payload);
+}
+
+test('thinq_connect: MQTT - кодирование пакетов и длины', function () {
+    same(bin2hex(mqtt_length(0)), '00', 'длина 0');
+    same(bin2hex(mqtt_length(127)), '7f', 'длина 127');
+    same(bin2hex(mqtt_length(128)), '8001', 'длина 128 - два байта');
+    same(bin2hex(mqtt_length(321)), 'c102', 'длина 321');
+    same(bin2hex(mqtt_connect_packet('cid', 60)), '100f' . '00044d515454' . '04' . '02' . '003c' . '0003' . bin2hex('cid'), 'CONNECT 3.1.1, clean session, keepalive 60');
+    same(bin2hex(mqtt_subscribe_packet(1, array('a/b'))), '820800010003' . bin2hex('a/b') . '01', 'SUBSCRIBE QoS 1');
+    list($topic, $payload, $id) = mqtt_parse_publish(0x02, mqtt_string('t/x') . pack('n', 9) . '{"a":1}');
+    same(array($topic, $payload, $id), array('t/x', '{"a":1}', 9), 'PUBLISH QoS 1 разобран вместе с packet id');
+});
+
+test('thinq_connect: MQTT - подписка, приём push и событий, PUBACK, разрыв соединения', function () {
+    list($server, $client) = mqtt_pair();
+    $event = json_encode(array('event' => array('deviceId' => 'D1', 'pushType' => 'DEVICE_STATUS', 'report' => array('runState' => array('currentState' => 'PAUSE')))));
+    fwrite($server, mqtt_packet(0x20, chr(0) . chr(0)));                  # CONNACK ok
+    fwrite($server, mqtt_packet(0x90, pack('n', 1) . chr(1)));            # SUBACK QoS 1
+    fwrite($server, mqtt_publish_packet('app/clients/cid/push', $event, 1, 7));
+    fwrite($server, mqtt_publish_packet('app/clients/cid/push', '{"push":"WASHING_IS_COMPLETE"}'));
+    stream_socket_shutdown($server, STREAM_SHUT_WR);                      # брокер закрыл соединение: после данных клиент читает EOF
+    $lines = array();
+    list($ok, $message) = thinq_mqtt_listen($client, 'cid', array('app/clients/cid/push'), function ($text) use (&$lines) {
+        $lines[] = $text;
+    });
+    same($ok, false, 'закрытие соединения - не успех');
+    same($message, 'соединение с брокером закрыто', 'сообщение');
+    same(count($lines), 3, 'подписка + два сообщения');
+    check(strpos($lines[0], 'подписка оформлена: app/clients/cid/push') !== false, 'подписка оформлена');
+    check(strpos($lines[1], 'app/clients/cid/push {"event"') !== false && strpos($lines[1], 'PAUSE') !== false, 'событие дошло как есть');
+    check(strpos($lines[2], '{"push":"WASHING_IS_COMPLETE"}') !== false, 'push дошёл');
+    fclose($client);
+});
+
+test('thinq_connect: MQTT - отказы брокера: CONNACK с ошибкой, SUBACK 0x80, тишина', function () {
+    list($server, $client) = mqtt_pair();
+    fwrite($server, mqtt_packet(0x20, chr(0) . chr(5)));                  # not authorized
+    list($ok, $message) = thinq_mqtt_listen($client, 'cid', array('t'), function () {
+    });
+    check(!$ok && strpos($message, 'код 5') !== false, 'отказ в подключении: ' . $message);
+
+    list($server, $client) = mqtt_pair();
+    fwrite($server, mqtt_packet(0x20, chr(0) . chr(0)));
+    fwrite($server, mqtt_packet(0x90, pack('n', 1) . chr(0x80)));
+    list($ok, $message) = thinq_mqtt_listen($client, 'cid', array('app/other'), function () {
+    });
+    check(!$ok && strpos($message, 'app/other') !== false, 'отказ в подписке: ' . $message);
+
+    list($server, $client) = mqtt_pair();
+    fwrite($server, mqtt_packet(0x20, chr(0) . chr(0)));
+    fwrite($server, mqtt_packet(0x90, pack('n', 1) . chr(1)));
+    $lines = array();
+    list($ok) = thinq_mqtt_listen($client, 'cid', array('t'), function ($text) use (&$lines) {
+        $lines[] = $text;
+    }, microtime(true) + 1.5);
+    same($ok, true, 'до --duration слушали без сообщений - это успех');
+    stream_set_blocking($server, false); # клиент соединение не закрывал: читаем то, что уже отправлено
+    $sent = stream_get_contents($server, -1);
+    check(substr($sent, -2) === chr(0xE0) . chr(0), 'в конце клиент отправил DISCONNECT');
+});
+
+test('thinq_connect: listen - регистрация, сертификат (CSR без заголовков), подписки на push и события, MQTT', function () {
+    $dir = sys_get_temp_dir() . '/thinq_state_' . getmypid();
+    $log = array();
+    $http = thinq_fake_http($log, array(
+        'GET /route' => array(200, json_encode(array('response' => array('apiServer' => 'https://api-eic.lgthinq.com', 'mqttServer' => 'mqtts://broker.test:8883')))),
+        'GET /devices' => array(200, json_encode(array('response' => array(array('deviceId' => 'D1', 'deviceInfo' => array()))))),
+        'POST /client' => array(200, '{"response":{}}'),
+        'POST /client/certificate' => array(200, json_encode(array('response' => array('resultCode' => '0000', 'result' => array(
+            'certificatePem' => "-----BEGIN CERTIFICATE-----\nMIIFAKE\n-----END CERTIFICATE-----\n",
+            'subscriptions' => array('app/clients/test-cid/push'),
+        ))))),
+        'POST /push/devices' => array(200, '{"response":{}}'),
+        'POST /push/D1/subscribe' => array(200, '{"response":{}}'),
+        'POST /event/D1/subscribe' => array(200, '{"response":{}}'),
+    ));
+    $broker = null;
+    $connect = function ($url, $pem) use (&$broker) {
+        list($server, $client) = mqtt_pair();
+        fwrite($server, mqtt_packet(0x20, chr(0) . chr(0)));
+        fwrite($server, mqtt_packet(0x90, pack('n', 1) . chr(1)));
+        fwrite($server, mqtt_publish_packet('app/clients/test-cid/push', '{"push":"ERROR_DURING_WASHING"}'));
+        stream_socket_shutdown($server, STREAM_SHUT_WR);
+        $GLOBALS['MQTT_TEST_SERVER'] = $server;
+        $broker = array($url, $pem);
+        return array($client, null);
+    };
+    $lines = array();
+    list($code, $out, $err) = thinq_run(array('t', 'listen', '--country=RU', '--base-url=https://api-eic.lgthinq.com', '--client-id=test-cid', "--state-dir=$dir", '--hours=5'),
+        array('THINQ_PAT' => 'SECRET-PAT'), $http, function ($text) use (&$lines) {
+            $lines[] = $text;
+        }, $connect);
+    $text = implode('', $lines);
+    same($code, 1, 'после закрытия брокером - ошибка соединения: ' . $err);
+    $requests = array_map(function ($r) {
+        return $r['method'] . ' ' . parse_url($r['url'], PHP_URL_PATH);
+    }, $log);
+    same($requests, array('POST /client', 'POST /client/certificate', 'GET /route', 'GET /devices', 'POST /push/devices', 'POST /push/D1/subscribe', 'POST /event/D1/subscribe'), 'порядок запросов к LG');
+    $csr = json_decode($log[1]['body'], true)['body'];
+    same($csr['service-code'], 'SVC202', 'service-code в запросе сертификата');
+    check($csr['csr'] !== '' && strpos($csr['csr'], 'BEGIN') === false && strpos($csr['csr'], 'MII') === 0 && !preg_match('~\s~', $csr['csr']), 'CSR одной строкой без BEGIN/END, как в SDK LG');
+    same(json_decode($log[0]['body'], true), array('body' => array('type' => 'MQTT', 'service-code' => 'SVC202', 'device-type' => '607', 'allowExist' => true)), 'регистрация клиента (allowExist - повторный запуск)');
+    same(json_decode($log[6]['body'], true), array('expire' => array('unit' => 'HOUR', 'timer' => 5)), 'подписка на события на --hours');
+    same($broker[0], 'mqtts://broker.test:8883', 'брокер из /route');
+    $pem = file_get_contents($broker[1]);
+    check(strpos($pem, 'BEGIN CERTIFICATE') !== false && strpos($pem, 'PRIVATE KEY') !== false, 'в PEM клиента сертификат и ключ');
+    same(substr(sprintf('%o', fileperms($broker[1])), -4), '0600', 'права файла с ключом 0600');
+    check(strpos($text, 'D1: push подписан, события подписан на 5 ч') !== false, 'итог по устройству');
+    check(strpos($text, 'ERROR_DURING_WASHING') !== false, 'push из брокера напечатан');
+    check(strpos($text . $err, 'SECRET-PAT') === false && strpos($text . $err, 'PRIVATE KEY') === false, 'ни токена, ни ключа в выводе');
+
+    # второй запуск: ключ и сертификат переиспользуются, /client/certificate не вызывается
+    $log = array();
+    thinq_run(array('t', 'listen', 'D1', '--country=RU', '--base-url=https://api-eic.lgthinq.com', '--client-id=test-cid', "--state-dir=$dir"), array('THINQ_PAT' => 'P'), $http, function () {
+    }, $connect);
+    check(!in_array('POST /client/certificate', array_map(function ($r) {
+        return $r['method'] . ' ' . parse_url($r['url'], PHP_URL_PATH);
+    }, $log), true), 'повторно сертификат не запрашивается');
+    check(!in_array('GET /devices', array_map(function ($r) {
+        return parse_url($r['url'], PHP_URL_PATH) === '/devices' ? 'GET /devices' : '';
+    }, $log), true), 'с явным deviceId список устройств не нужен');
+    foreach (glob("$dir/*") as $file) {
+        unlink($file);
+    }
+    rmdir($dir);
+});
+
+test('thinq_connect: push-/event- команды и списки', function () {
+    $routes = array(
+        'POST /push/D1/subscribe' => array(200, '{"response":{}}'),
+        'DELETE /push/D1/unsubscribe' => array(200, '{"response":{}}'),
+        'POST /event/D1/subscribe' => array(200, '{"response":{}}'),
+        'DELETE /event/D1/unsubscribe' => array(200, '{"response":{}}'),
+        'GET /push' => array(200, '{"response":[{"deviceId":"D1"}]}'),
+        'GET /event' => array(200, '{"response":[]}'),
+        'GET /push/devices' => array(200, '{"response":["cid"]}'),
+    );
+    foreach (array('push-subscribe' => 'POST /push/D1/subscribe', 'push-unsubscribe' => 'DELETE /push/D1/unsubscribe', 'event-subscribe' => 'POST /event/D1/subscribe', 'event-unsubscribe' => 'DELETE /event/D1/unsubscribe') as $command => $expected) {
+        $log = array();
+        list($code) = thinq_run(array('t', $command, 'D1', '--country=RU', '--base-url=https://x.test', '--hours=3'), array('THINQ_PAT' => 'P'), thinq_fake_http($log, $routes));
+        same($code, 0, "$command: успех");
+        same($log[0]['method'] . ' ' . parse_url($log[0]['url'], PHP_URL_PATH), $expected, "$command: запрос");
+        same($command === 'event-subscribe' ? json_decode($log[0]['body'], true) : $log[0]['body'], $command === 'event-subscribe' ? array('expire' => array('unit' => 'HOUR', 'timer' => 3)) : null, "$command: тело");
+    }
+    foreach (array('push-list' => 'D1', 'event-list' => '[]', 'clients' => 'cid') as $command => $needle) {
+        $log = array();
+        list($code, $out) = thinq_run(array('t', $command, '--country=RU', '--base-url=https://x.test'), array('THINQ_PAT' => 'P'), thinq_fake_http($log, $routes));
+        check($code === 0 && strpos($out, $needle) !== false, "$command: вывод содержит $needle");
+    }
 });
 
 # ------------------------------------------------------------ режим отладки: без него ничего не выводится
@@ -972,6 +1409,9 @@ function output_outside_wrappers($file)
 test('отладка: прямых debmes/echo/print нет нигде, кроме обёрток log() и debug_log()', function () {
     $violations = array();
     foreach (array_merge(glob(ROOT_DIR . '/modules/LGsmartthinq/*.php'), glob(ROOT_DIR . '/scripts/*.php')) as $file) {
+        if (basename($file) === 'thinq_connect.php') {
+            continue; # отдельная консольная утилита: вывод в консоль - её назначение, в Majordomo она не подключается
+        }
         $violations = array_merge($violations, output_outside_wrappers($file));
     }
     same($violations, array(), 'вывод мимо режима отладки');
@@ -1255,8 +1695,18 @@ test('карточка: сохранение без полей даты не п�
     run_card($module, $id, array('title' => 'С датой', 'updated_date' => '16/12/2026'));
 });
 
+test('кнопка "Выключить": PowerOff = Control/Power/Off без data', function () {
+    $module = test_module();
+    $id = test_seed_device();
+    monitor_ok($module->api);
+    run_card($module, $id, array(), 'off');
+    $control = $module->api->requests_to('rtiControl');
+    same(count($control), 1, 'одна команда');
+    same(array($control[0][1]['cmd'], $control[0][1]['cmdOpt'], $control[0][1]['value'], $control[0][1]['data']), array('Control', 'Power', 'Off', ''), 'Control/Power/Off, data пустая');
+});
+
 test('карточка: кнопки управления не сохраняют запись, но выполняют команду', function () {
-    foreach (array('stop' => 'stopped', 'pause' => 'paused', 'wake' => 'woken') as $action => $result) {
+    foreach (array('stop' => 'stopped', 'pause' => 'paused', 'wake' => 'woken', 'off' => 'off') as $action => $result) {
         $module = test_module();
         $id = test_seed_device(array(), array('TITLE' => 'Старое имя'));
         monitor_ok($module->api);

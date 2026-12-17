@@ -81,7 +81,7 @@ function SQLInsert($table, $row)
         'lgsmarthinq_devices' => array('DEVICE_ID' => '', 'MAC' => '', 'IMAGE' => '', 'TITLE' => '', 'LINKED_OBJECT' => '', 'LINKED_PROPERTY' => '', 'LINKED_METHOD' => '', 'UPDATED' => null),
     ); # как в настоящей таблице: неуказанные колонки получают значения по умолчанию
     $row = array_merge($defaults[$table] ?? array(), $row);
-    $id = count($GLOBALS['TEST_DB'][$table]) + 1;
+    $id = ($GLOBALS['TEST_DB'][$table] ? max(array_keys($GLOBALS['TEST_DB'][$table])) : 0) + 1; # как AUTO_INCREMENT: номера удалённых строк не переиспользуются
     $row['ID'] = $id;
     $GLOBALS['TEST_DB'][$table][$id] = $row;
     return $id;
@@ -98,6 +98,12 @@ function SQLUpdate($table, $row)
 
 function SQLExec($sql)
 {
+    if (preg_match('/^\s*DELETE\s+(FROM\s+\w+\s+WHERE\s+.*)$/is', $sql, $m)) {
+        preg_match('/FROM\s+(\w+)/i', $m[1], $t);
+        foreach (test_db_where('SELECT * ' . $m[1]) as $row) {
+            unset($GLOBALS['TEST_DB'][$t[1]][$row['ID']]);
+        }
+    }
 }
 
 # запрос формы и вспомогательные функции фреймворка, которые использует lgsmarthinq_devices_edit.inc.php
@@ -154,8 +160,13 @@ class module
     public $result = '';
     public $data = array();
 
+    public $stored_config = null; # то, что getConfig() "прочитает из БД" (карточка устройства вызывает методы с пустым config)
+
     function getConfig()
     {
+        if ($this->stored_config !== null) {
+            $this->config = $this->stored_config;
+        }
         return $this->config;
     }
 

@@ -37,6 +37,17 @@ sg("washer.status", 0);   // = Stop
 `SetRinseOption`, `SetReserve_Time_H`, `SetReserve_Time_M`, `SetLoadItem`, `SetOption1`,
 `SetOption2`, `SetSmartCourse` (см. раздел 3, откуда брать значения).
 
+`Stop`/`Pause` машинка принимает всегда (ответ API `0000`), но выполняет только при включённом на её панели «Удалённом
+запуске» (бит `RemoteStart` в мониторинге). Включить его командой нельзя (проверено на WTWS3: Start с `RemoteStart=1`
+бит не меняет). `Start`/`Resume` от этого режима не зависят. Если режим выключен, модуль всё равно шлёт Stop, пишет
+предупреждение в лог (режим отладки) и показывает его в карточке устройства. Результат виден в строках
+`stop_wash: …`, `wait_state_change: …`.
+
+Если устройство перепривязали в приложении ThinQ, у него меняется `deviceId` (в логе `0009 Device does not exist`).
+Демон сам переносит новый `deviceId` в старую запись и удаляет автоматически созданный дубль, если нашлась ровно одна
+такая пара (старая запись пропала из аккаунта 3 опроса подряд, новая того же типа и без привязок). Привязки к объекту,
+свойства и методы остаются у старой записи. Если кандидатов несколько, запись не трогается: перенесите привязки руками.
+
 Код: `LGsmartthinq.class.php:propertySetHandle()`.
 
 ### 1.2. Прямой вызов метода модуля (из сценария/крона/другого модуля)
@@ -215,7 +226,28 @@ LG ThinQ — это и есть корректный набор параметр
 доступен на запись и демону, и веб-серверу (иначе устаревший кеш будет пересобираться при каждом открытии, но вкладка продолжит работать).
 В режиме отладки время выдачи и сборки пишется в лог.
 
-## 7. Тесты
+## 7. Консольный клиент официального ThinQ Connect API
+
+`scripts/thinq_connect.php` работает с официальным LG ThinQ Connect API по личному токену (PAT, выдаётся на
+https://connect-pat.lgthinq.com; описание API - `modules/LGsmartthinq/openapi.json`). Это отдельная утилита, модуль её не
+использует. Токен - в переменной `THINQ_PAT`, не в аргументах:
+
+```
+export THINQ_PAT=<токен>
+php scripts/thinq_connect.php devices --country=RU          # список устройств
+php scripts/thinq_connect.php profile <deviceId> --country=RU
+php scripts/thinq_connect.php state   <deviceId> --country=RU
+php scripts/thinq_connect.php stop    <deviceId> --country=RU   # start | stop | power-off | wake-up
+php scripts/thinq_connect.php control <deviceId> '{"operation":{"washerOperationMode":"STOP"}}' --country=RU
+php scripts/thinq_connect.php listen --country=RU               # push и события в реальном времени (MQTT)
+```
+
+`listen` регистрирует клиента, выпускает сертификат (закрытый ключ создаётся локально, в LG уходит только CSR), подписывает
+устройства на push и на события и печатает сообщения брокера LG строкой на сообщение. Ключ и сертификат лежат в
+`--state-dir` (по умолчанию `~/.thinq_connect`, права 0600). Подробности - в шапке скрипта. Если `devices` вернул пустой
+список, Connect API ваше устройство не видит (старые модели на прежней платформе ThinQ в него часто не попадают).
+
+## 8. Тесты
 
 Без зависимостей, без Majordomo и без доступа к LG (сеть и БД подменены заглушками в `modules/LGsmartthinq/tests/bootstrap.php`):
 
