@@ -42,6 +42,7 @@
   <button type="submit" name="wash_action" value="pause" class="btn btn-warning">Пауза</button>
   <button type="submit" name="wash_action" value="resume" class="btn btn-primary" title="Работает только из состояния PAUSE">Продолжить</button>
   <button type="submit" name="wash_action" value="wake" class="btn btn-default">Разбудить</button>
+  <button type="submit" name="wash_action" value="off" class="btn btn-default" onclick="return confirm('Выключить питание машинки командой PowerOff?');">Выключить</button>
   [#if HAS_SMART_MODE#]<button type="submit" name="wash_action" value="smart" class="btn btn-info">Умный режим</button>[#endif#]
   <button type="submit" name="wash_action" value="probe" class="btn btn-default" title="Сырые ответы ThinQ2: состояние сети и история энергопотребления">Диагностика</button>
   <br>
@@ -50,8 +51,10 @@
   [#if WASH_RESULT="paused"#]<span class="text-success">Команда "пауза" отправлена</span>[#endif#]
   [#if WASH_RESULT="resumed"#]<span class="text-success">Команда "продолжить" обработана (отправляется только если машинка на паузе; причина отказа пишется в лог при включённом режиме отладки)</span>[#endif#]
   [#if WASH_RESULT="woken"#]<span class="text-success">Команда "разбудить" отправлена</span>[#endif#]
+  [#if WASH_RESULT="off"#]<span class="text-success">Команда "выключить" (PowerOff) отправлена</span>[#endif#]
   [#if WASH_RESULT="smart"#]<span class="text-success">Команда "умный режим" отправлена</span>[#endif#]
   [#if WASH_RESULT="probed"#]<span class="text-success">Ответы сохранены в LGAPI_probe_*.json рядом с модулем:</span>[#endif#]
+  [#if WASH_WARNING_REMOTE_OFF#]<br><span class="text-warning">На панели машинки выключен «Удалённый запуск»: «Стоп» и «Пауза» в этом режиме машинка принимает, но не выполняет. Включите «Удалённый запуск» кнопкой на машинке. «Старт» и «Продолжить» от него не зависят.</span>[#endif#]
   [#if PROBE_RESULT#]<pre style="max-height:300px;overflow:auto">[#PROBE_RESULT#]</pre>[#endif#]
  </div>
 </div>

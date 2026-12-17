@@ -14,6 +14,7 @@ require DIR_MODULES . '/LGsmartthinq/LGAPI.php';
 class LGsmartthinq extends module
 {
     public $api;
+    public $wash_warning = Null; # причина, по которой команда, скорее всего, не сработает (показывается в карточке устройства)
     private $help_cache_checked = array();
 
     /**
@@ -421,7 +422,7 @@ class LGsmartthinq extends module
         $result = array();
         foreach (array('network' => 'get_network_status', 'energy' => 'get_energy_history') as $kind => $method) {
             $json = json_encode($this->api->$method($device), JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT);
-            file_put_contents(__DIR__ . "/LGAPI_probe_{$type}_{$kind}.json", $json);
+            $this->api->write_file_atomic(__DIR__ . "/LGAPI_probe_{$type}_{$kind}.json", $json); # ответ показывается и без сохранения
             $result[$kind] = $json;
         }
         return $result;
@@ -472,10 +473,7 @@ class LGsmartthinq extends module
      */
     function pause_wash($device_id)
     {
-        if ($this->child_lock_on($device_id, 'pause_wash')) {
-            return Null;
-        }
-        return $this->send_simple_command($device_id, 'Operation', 'Stop');
+        return $this->stop_or_pause($device_id, 'pause_wash');
     }
 
     /**
@@ -508,7 +506,81 @@ class LGsmartthinq extends module
      */
     function stop_wash($device_id)
     {
-        return $this->send_simple_command($device_id, 'Operation', 'Stop');
+        return $this->stop_or_pause($device_id, 'stop_wash');
+    }
+
+    /**
+     * Stop и Pause - одна и та же команда OperationStop (в приложении LG кнопка "Пауза" во время стирки). Как в приложении:
+     * при включённой защите от детей не шлём, из режима ожидания (Standby) сначала будим. После отправки читаем состояние
+     * и пишем в лог (при включённой отладке), сменился ли State: ответ API 0000 означает только "команда принята облаком".
+     */
+    function stop_or_pause($device_id, $caller)
+    {
+        $this->wash_warning = Null;
+        $this->getConfig();
+        $this->debug_log("$caller: старт, device_id='$device_id'");
+        if ($this->child_lock_on($device_id, $caller)) {
+            return Null;
+        }
+        $this->getConfig();
+        $this->set_tokens_to_api();
+        $device = $this->getDeviceByID($device_id);
+        if (!$device || !$device->deviceId) {
+            $this->debug_log("$caller: device not found, device_id='$device_id'");
+            return Null;
+        }
+        $before = $this->read_state_for_log($device, $caller, 'до команды');
+        if (is_array($before) && (string)($before['Standby'] ?? '') === LGAPI::STANDBY_ON) {
+            $this->debug_log("$caller: машинка в режиме ожидания (Standby), сначала WakeUp");
+            $awake = $this->wake_up_and_wait($device);
+            $this->debug_log("$caller: после WakeUp " . ($awake ? 'проснулась' : 'не проснулась, шлю Stop всё равно'));
+            $before = $this->read_state_for_log($device, $caller, 'после WakeUp');
+        }
+        if (is_array($before) && $this->api->is_active_state($before['State'] ?? Null)
+            && (string)($before['RemoteStart'] ?? '') !== LGAPI::FLAG_ON) {
+            # проверено на WTWS3: машинка принимает Stop (ответ 0000), но выполняет его только при включённом на панели
+            # "удалённом запуске"; Start с RemoteStart=1 этот режим не включает (в мониторинге бит остаётся 0)
+            $this->wash_warning = 'remote_off';
+            $this->debug_log("$caller: на панели машинки выключен \"удалённый запуск\" (RemoteStart), Stop/Pause в этом режиме она, скорее всего, не выполнит; Start и Resume от него не зависят");
+        }
+        $from = is_array($before) ? ($before['State'] ?? Null) : Null;
+        $result = $this->api->start_command($device, 'Control', 'Operation', 'Stop', Null);
+        $code = $result->returnCd ?? ($this->api->get_last_error_code() ?? 'нет ответа');
+        if ($result === Null) {
+            $this->debug_log("$caller: команда не отправлена или отклонена (код $code: " . $this->api->get_last_error_message() . ')');
+        }
+        $after = $result === Null ? Null : $this->api->wait_state_change($device, $from); # без $from просто пишем состояние в лог
+        $this->debug_log("$caller: итог device_id='$device_id' State до=" . ($from ?? '?') . ", ответ API=" . $code
+            . ", State после=" . (is_array($after) ? ($after['State'] ?? '?') : '?')
+            . $this->stop_verdict($result, $from, $after));
+        return $result;
+    }
+
+    # Читает состояние и пишет его в лог (сводка + hex байтов мониторинга); при неудаче - причину
+    function read_state_for_log($device, $caller, $when)
+    {
+        $encoded = $this->api->read_device_bytes($device, 8); # первый ответ мониторинга часто приходит только через несколько секунд
+        if ($encoded === Null) {
+            $this->debug_log("$caller: состояние $when не прочитано, код LG: " . ($this->api->get_state_error_code() ?? 'нет данных мониторинга'));
+            return Null;
+        }
+        $this->debug_log("$caller: состояние $when: " . $this->api->state_summary($device, $encoded));
+        return $this->api->decode_data($device, $encoded);
+    }
+
+    # Короткий вывод для лога: чем закончилась команда
+    function stop_verdict($result, $from, $after)
+    {
+        if ($result === Null) {
+            return ' (команда до машинки не дошла - причина в строках выше: код LG и мониторинг)';
+        }
+        if ($from === Null || !is_array($after)) {
+            return ' (состояние до или после не прочитано: изменение State проверить нельзя, смотрите строки wait_state_change)';
+        }
+        if (($after['State'] ?? Null) === $from) {
+            return ' (команда отправлена, но State не изменился: машинка её приняла и не выполнила - см. PreState/Option2/Error в строках выше)';
+        }
+        return ' (State изменился - команда выполнена)';
     }
 
     /**
@@ -676,6 +748,9 @@ class LGsmartthinq extends module
      */
     function debug_log($message, $console = false)
     {
+        if (empty($this->config)) {
+            $this->getConfig(); # из карточки устройства метод вызывается без загруженных настроек
+        }
         if (empty($this->config['API_DEBUG'])) {
             return;
         }
@@ -769,6 +844,77 @@ class LGsmartthinq extends module
                 }
             }
             $this->flag_missing_devices($devices);
+            $this->merge_replaced_devices($devices);
+        }
+    }
+
+    # Строка без привязок к объектам (создана опросом автоматически): ни у устройства, ни у его значений нет linked_object
+    function row_is_unlinked($row)
+    {
+        if (!in_array((string)($row['LINKED_OBJECT'] ?? ''), array('', '0'), true)) {
+            return false;
+        }
+        foreach ((array)SQLSelect("SELECT * FROM lgsmarthinq_values WHERE DEVICE_ID='" . $row['ID'] . "'") as $value) {
+            if (!in_array((string)($value['LINKED_OBJECT'] ?? ''), array('', '0'), true)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Устройство перепривязали в приложении ThinQ: у него новый deviceId, а привязки (объект washer, свойства, методы)
+     * остались у старой записи. Если старая запись уже помечена отсутствующей (MISSING_CYCLES опросов), а рядом есть
+     * ровно одна более новая автоматически созданная запись того же типа без привязок - старая запись получает
+     * новый deviceId и свежие значения, а дубль удаляется. Неоднозначные случаи (несколько кандидатов) не трогаем.
+     */
+    function merge_replaced_devices($api_devices)
+    {
+        $seen = array();
+        foreach ((array)$api_devices as $api_device) {
+            if (!empty($api_device->deviceId)) {
+                $seen[$api_device->deviceId] = true;
+            }
+        }
+        if (!$seen) {
+            return;
+        }
+        $orphans = array();
+        $fresh = array();
+        foreach ((array)SQLSelect("SELECT * FROM lgsmarthinq_devices") as $row) {
+            $type = (string)$this->get_device_property($row['ID'], 'deviceType');
+            if ($type === '') {
+                continue;
+            }
+            if (isset($seen[$row['DEVICE_ID']]) || ($row['MAC'] !== '' && isset($seen[$row['MAC']]))) {
+                if ($this->row_is_unlinked($row)) {
+                    $fresh[$type][] = $row;
+                }
+            } else if ((int)$this->get_device_property($row['ID'], 'MissingCount') >= self::MISSING_CYCLES) {
+                $orphans[$type][] = $row;
+            }
+        }
+        foreach ($orphans as $type => $old_rows) {
+            $new_rows = $fresh[$type] ?? array();
+            if (count($old_rows) != 1 || count($new_rows) != 1 || (int)$new_rows[0]['ID'] < (int)$old_rows[0]['ID']) {
+                continue;
+            }
+            $old = $old_rows[0];
+            $new = $new_rows[0];
+            $old_props = $this->device_props($old['ID']);
+            foreach ($this->device_props($new['ID']) as $title => $value_row) {
+                $this->set_device_property($old['ID'], $title, $value_row['VALUE'], $old_props);
+            }
+            SQLExec("DELETE FROM lgsmarthinq_values WHERE DEVICE_ID='" . $new['ID'] . "'");
+            SQLExec("DELETE FROM lgsmarthinq_devices WHERE ID='" . $new['ID'] . "'");
+            $old_device_id = $old['DEVICE_ID'];
+            $old['DEVICE_ID'] = $new['DEVICE_ID'];
+            if ($new['MAC'] !== '') {
+                $old['MAC'] = $new['MAC'];
+            }
+            $old['UPDATED'] = date('Y-m-d H:i:s');
+            SQLUpdate('lgsmarthinq_devices', $old);
+            $this->debug_log("device_id=" . $old['ID'] . ": устройство перепривязано в ThinQ, deviceId '$old_device_id' -> '" . $new['DEVICE_ID'] . "'; привязки сохранены, дубль id=" . $new['ID'] . " удалён");
         }
     }
 

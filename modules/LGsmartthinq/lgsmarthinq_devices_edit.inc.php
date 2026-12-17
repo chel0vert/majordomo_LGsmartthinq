@@ -26,6 +26,9 @@ if ($rec['ID']) {
     } else if ($wash_action == 'wake') {
         $this->wake_up_device($rec['ID']);
         $out['WASH_RESULT'] = 'woken';
+    } else if ($wash_action == 'off') {
+        $this->power_off_device($rec['ID']);
+        $out['WASH_RESULT'] = 'off';
     } else if ($wash_action == 'smart') {
         $this->start_smart_mode($rec['ID']);
         $out['WASH_RESULT'] = 'smart';
@@ -34,6 +37,9 @@ if ($rec['ID']) {
         $probe = $this->probe_device($rec['ID']);
         $out['PROBE_RESULT'] = $probe ? LGHelp::esc(implode("\n\n", $probe)) : '';
         $out['WASH_RESULT'] = 'probed';
+    }
+    if ($this->wash_warning) {
+        $out['WASH_WARNING_' . strtoupper($this->wash_warning)] = 1; # только когда есть: 0 шаблонизатор на PHP 8 считает заданным
     }
     if ($this->tab == '') {
         require_once(__DIR__ . '/LGHelp.php');

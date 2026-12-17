@@ -265,8 +265,8 @@ class LGHelp
         $data = self::build($type);
         if ($data !== null) {
             $tmp = $file . '.tmp' . getmypid();
-            if (file_put_contents($tmp, json_encode($data, JSON_UNESCAPED_UNICODE)) !== false) {
-                rename($tmp, $file);
+            if (@file_put_contents($tmp, json_encode($data, JSON_UNESCAPED_UNICODE)) !== false) { # нет прав на запись - справка просто не кешируется
+                @rename($tmp, $file);
             }
             @unlink($tmp);
         }

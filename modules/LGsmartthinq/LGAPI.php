@@ -49,13 +49,18 @@ class LGAPI
         '0009' => 'Device does not exist (deviceId не зарегистрирован в этом LG-аккаунте - устройство могли удалить/перепривязать)',
         '0011' => 'Устройством сейчас управляет другой пользователь (повторить позже)',
         '0102' => 'Токен доступа устарел',
+        '0111' => 'Устройство не успело ответить на команду (команда, скорее всего, дошла - результат видно по состоянию)',
         '0106' => 'Устройство не в сети (выключено из розетки или нет Wi-Fi)',
         '9000' => 'Нет питания или связи с устройством',
         '9003' => 'Не удалось создать сессию',
+        '9999' => 'Прочая ошибка шлюза LG',
     );
     private $config_memo = array();
     private $state_error_code = Null;
     const STANDBY_ON = '@CP_ON_EN_W';
+    const FLAG_ON = '@CP_ON_EN_W';
+    # состояния, в которых имеет смысл останавливать/ставить на паузу
+    private static $ACTIVE_STATES = array('@WM_STATE_RUNNING_W', '@WM_STATE_RINSING_W', '@WM_STATE_SPINNING_W', '@WM_STATE_DETECTING_W', '@WM_STATE_DRYING_W');
     const STATE_PAUSE = '@WM_STATE_PAUSE_W';
 
     function __construct($country, $language, $redirected_url=Null)
@@ -124,7 +129,12 @@ class LGAPI
     }
 
 
-    function lgedm_post($url = '', $data = array(), $add_headers = Null, $data_root = Null)
+    /**
+     * $retry_errors = false - для команд управления: повтор ошибочного ответа (0111 "устройство не успело ответить", 9999)
+     * отправил бы ту же команду машинке ещё раз (двойной сигнал, пауза/стоп "переключаются"). Повторяется только запрос
+     * после обновления токена (0102/9003).
+     */
+    function lgedm_post($url = '', $data = array(), $add_headers = Null, $data_root = Null, $retry_errors = true)
     {
         $success = false;
         $try = 1;
@@ -141,6 +151,9 @@ class LGAPI
             $code = $result->resultCode ?? Null;
             if (!$code){
                 $code = $result->$data_root->returnCd ?? Null;
+            }
+            if (!$code && preg_match('~<returnCd>(\d+)</returnCd>~', (string)$response, $xml)) {
+                $code = $xml[1]; # шлюз иногда отвечает XML вместо JSON (например, 9999)
             }
             $this->log_request('POST', $url, $data, $code, $try);
             if ($code == "0102" || $code == "9003" ) {
@@ -161,7 +174,7 @@ class LGAPI
                 $this->last_error_code = $code;
                 $this->last_error_message = $this->return_code_message($code);
                 $this->log("LG API ошибка $code (" . $this->last_error_message . "): " . substr((string)$response, 0, 300));
-                if (in_array($code, $this->NON_RETRYABLE_RETURN_CODES)) {
+                if (!$retry_errors || in_array($code, $this->NON_RETRYABLE_RETURN_CODES)) {
                     break;
                 }
             }
@@ -659,6 +672,106 @@ class LGAPI
         return $result;
     }
 
+    /**
+     * Трассировка для отладки (только при включённой отладке): ответ API целиком по полям, без токенов и заголовков.
+     * В отличие от log_request пишется и для кода 0000: по ней видно, что именно ответил LG на команду управления.
+     */
+    function trace_response($label, $response)
+    {
+        if (!$this->debug) {
+            return;
+        }
+        if (!is_object($response)) {
+            $this->log("$label -> пустой ответ (нет JSON/XML от шлюза LG)");
+            return;
+        }
+        $parts = array();
+        foreach (array('returnCd', 'returnMsg', 'stateCode', 'deviceState', 'workId', 'format', 'timestamp') as $key) {
+            if (isset($response->$key)) {
+                $parts[] = "$key=" . $response->$key;
+            }
+        }
+        $parts[] = 'returnData=' . (empty($response->returnData) ? 'нет' : bin2hex((string)base64_decode($response->returnData)));
+        $this->log("$label -> " . implode(' ', $parts));
+    }
+
+    /**
+     * Запрос управления для отладочного лога: тело JSON ровно как уходит в LG (без заголовков и токенов), data в hex и
+     * по именам слотов, у courseUpdate - XML курса. Только при включённой отладке.
+     */
+    function trace_request($label, $device, $data)
+    {
+        if (!$this->debug) {
+            return;
+        }
+        $this->log("$label -> тело запроса: " . json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
+        if (!empty($data['data'])) {
+            $this->log("$label -> data: hex=" . bin2hex((string)base64_decode($data['data'])) . ' ' . $this->describe_data($device, $data['data']));
+        }
+        if (!empty($data['courseData'])) {
+            $this->log("$label -> courseData (XML): " . base64_decode($data['courseData']));
+            if (preg_match('~<DATA>([^<]*)</DATA>~', (string)base64_decode($data['courseData']), $m)) {
+                $this->log("$label -> данные курса: hex=" . bin2hex((string)base64_decode($m[1])) . ' ' . $this->describe_data($device, $m[1]));
+            }
+        }
+    }
+
+    # Расшифровка битового слота (Value.<слот>.type = Bit, например Option1/Option2): "[RemoteStart,DoorLock]" - какие биты
+    # взведены, "[-]" - ни одного; для небитовых слотов пустая строка
+    function bit_names($config, $slot, $value)
+    {
+        if (($config->Value->$slot->type ?? Null) != 'Bit') {
+            return '';
+        }
+        $set = array();
+        foreach (($config->Value->$slot->option ?? array()) as $bit) {
+            if (((int)$value >> (int)$bit->startbit) & 1) {
+                $set[] = $bit->value;
+            }
+        }
+        return '[' . ($set ? implode(',', $set) : '-') . ']';
+    }
+
+    # data по байтам с именами слотов шаблона OperationStart.data (у всех команд с данными раскладка одна)
+    function describe_data($device, $encoded)
+    {
+        $config = $this->get_device_configuration($device);
+        $template = (string)($config->ControlWifi->action->OperationStart->data ?? '');
+        $names = $template === '' ? array() : explode(',', trim($template, '[]'));
+        $bytes = array_values(unpack('C*', (string)base64_decode($encoded)) ?: array());
+        $parts = array();
+        foreach ($bytes as $i => $byte) {
+            $name = isset($names[$i]) && preg_match('/^\{\{(\w+)\}\}$/', trim($names[$i]), $m) ? $m[1] : '#' . $i;
+            $parts[] = "$name=$byte" . $this->bit_names($config, $name, $byte);
+        }
+        return '(' . implode(' ', $parts) . ')';
+    }
+
+    /**
+     * Строка для лога: ключевые поля мониторинга и сырые байты (hex). Байты нужны, чтобы увидеть то, что модуль
+     * не расшифровывает (PreState, Error, неизвестные коды State).
+     */
+    function state_summary($device, $encoded)
+    {
+        if (!$encoded) {
+            return 'нет данных мониторинга';
+        }
+        $state = $this->decode_data($device, $encoded);
+        $parts = array();
+        foreach (array('State', 'PreState', 'Standby', 'ChildLock', 'RemoteStart', 'DoorLock', 'InitialBit', 'Error', 'Course', 'SmartCourse', 'Remain_Time_H', 'Remain_Time_M') as $key) {
+            if (isset($state[$key])) {
+                $parts[] = "$key=" . $state[$key];
+            }
+        }
+        $config = $this->get_device_configuration($device);
+        foreach (array('Option1', 'Option2') as $key) {
+            if (isset($state[$key])) {
+                $parts[] = "$key=" . $state[$key] . $this->bit_names($config, $key, $state[$key]);
+            }
+        }
+        return implode(' ', $parts) . ' bytes=' . bin2hex((string)base64_decode($encoded));
+    }
+
     function monitor_result($device_id)
     {
         $this->check_gateway();
@@ -753,14 +866,17 @@ class LGAPI
             $data['data'] = $send_data;
         }
 
-        $response = $this->lgedm_post($url, $data, Null, 'lgedmRoot');
-        #print_r($response);
-        #echo "\n";
+        $this->log("rtiControl $category/$command/$value -> отправка: workId=" . $data['workId'] . ' data='
+            . ($data['data'] === '' ? 'нет' : bin2hex((string)base64_decode($data['data']))));
+        $this->trace_request("rtiControl $category/$command/$value", $device, $data);
+        $response = $this->lgedm_post($url, $data, Null, 'lgedmRoot', false);
+        $this->trace_response("rtiControl $category/$command/$value", $response);
         $code = $response->returnCd ?? Null;
         $result = Null;
-        if ($code == '0000') {
+        # 0111 - машинка не успела подтвердить, но команду облако отправило (приложение LG в этом случае проверяет состояние)
+        if ($code == '0000' || $code == '0111') {
             $result = $response;
-            if (($result->format ?? Null) == 'B64') {
+            if (($result->format ?? Null) == 'B64' && !empty($result->returnData)) {
                 $result->decoded_data = $this->decode_data($device, $result->returnData);
             }
         }
@@ -772,11 +888,12 @@ class LGAPI
         $result = Null;
         $workId = $this->monitor_start($device->deviceId);
         if ($workId) {
+            $this->log("start_command $category/$command/$value: мониторинг запущен, workId=$workId");
             $this->monitor_result($device->deviceId);
             $result = $this->send_command($device, $category, $command, $value, $params, $raw_data);
             $this->monitor_stop($device->deviceId);
         } else {
-            $this->log('Can not start monitor');
+            $this->log("start_command $category/$command/$value: мониторинг не запустился (код " . ($this->last_error_code ?? 'нет ответа') . '), команда не отправлена');
         }
         return $result;
     }
@@ -849,18 +966,15 @@ class LGAPI
      */
     function resume_program($device)
     {
-        $encoded = $this->read_device_bytes($device);
-        if ($encoded === Null) {
-            $this->log("resume_program: нет данных мониторинга устройства deviceId='$device->deviceId'");
-            return Null;
-        }
-        $state = $this->decode_data($device, $encoded);
-        if (($state['State'] ?? Null) !== self::STATE_PAUSE) {
-            $this->log("resume_program: устройство не на паузе (State=" . ($state['State'] ?? '?') . "), продолжение не отправляется");
-            return Null;
-        }
-        $config = $this->get_device_configuration($device);
-        $template = $config->ControlWifi->action->OperationStart->data ?? '';
+        return $this->start_from_monitoring($device, array('InitialBit' => 0), self::STATE_PAUSE);
+    }
+
+    /**
+     * Значения слотов {{Слот}} шаблона data по текущему мониторингу ($encoded, base64): байт по Monitoring.protocol,
+     * у битовых слотов (Value.<слот>.type = Bit) биты из $bits (имя => 0/1) принудительно выставляются/сбрасываются.
+     */
+    function slot_values($config, $template, $encoded, $bits = array())
+    {
         $offsets = array();
         foreach (($config->Monitoring->protocol ?? array()) as $field) {
             $offsets[$field->value] = (int)$field->startByte;
@@ -872,12 +986,34 @@ class LGAPI
             $values[$slot] = isset($offsets[$slot]) && isset($bytes[$offsets[$slot]]) ? ord($bytes[$offsets[$slot]]) : 0;
             if (($config->Value->$slot->type ?? Null) == 'Bit') {
                 foreach ($config->Value->$slot->option as $bit) {
-                    if ($bit->value == 'InitialBit') {
-                        $values[$slot] &= ~(1 << $bit->startbit);
+                    if (isset($bits[$bit->value])) {
+                        $mask = 1 << $bit->startbit;
+                        $values[$slot] = $bits[$bit->value] ? ($values[$slot] | $mask) : ($values[$slot] & ~$mask);
                     }
                 }
             }
         }
+        return $values;
+    }
+
+    /**
+     * Start с параметрами текущей программы из мониторинга; $bits - биты Option1/Option2, которые надо принудительно
+     * выставить (имя => 0/1); $only_state - выполнять только в этом состоянии (Null - в любом).
+     */
+    function start_from_monitoring($device, $bits, $only_state)
+    {
+        $encoded = $this->read_device_bytes($device, 8);
+        if ($encoded === Null) {
+            $this->log("start_from_monitoring: нет данных мониторинга устройства deviceId='$device->deviceId'");
+            return Null;
+        }
+        $state = $this->decode_data($device, $encoded);
+        if ($only_state !== Null && ($state['State'] ?? Null) !== $only_state) {
+            $this->log("start_from_monitoring: устройство не на паузе (State=" . ($state['State'] ?? '?') . ", нужно $only_state), Start не отправляется");
+            return Null;
+        }
+        $config = $this->get_device_configuration($device);
+        $values = $this->slot_values($config, $config->ControlWifi->action->OperationStart->data ?? '', $encoded, $bits);
         return $this->start_command($device, 'Control', 'Operation', 'Start', Null, $this->pack_course($device, $values));
     }
 
@@ -905,6 +1041,37 @@ class LGAPI
             $this->pause($interval);
         }
         return false;
+    }
+
+    /**
+     * Ждём, пока State устройства станет отличным от $from (например, после Stop/Pause); без $from (Null) просто
+     * опрашивает все попытки и пишет состояния в лог. Возвращает последнее
+     * прочитанное состояние (массив) или Null, если прочитать не удалось. Если State не изменился за $timeout
+     * секунд, вернётся то же состояние, что и было.
+     */
+    function wait_state_change($device, $from, $timeout = 15, $interval = 3)
+    {
+        $state = Null;
+        $attempts = (int)ceil($timeout / $interval);
+        for ($i = 0; $i < $attempts; $i++) {
+            $this->pause($interval);
+            $encoded = $this->read_device_bytes($device, 3);
+            $this->log('wait_state_change: опрос ' . ($i + 1) . '/' . $attempts . ': ' . ($encoded === Null
+                    ? 'состояние не прочитано (код ' . ($this->state_error_code ?? 'нет данных') . ')'
+                    : $this->state_summary($device, $encoded)));
+            if ($encoded !== Null) {
+                $state = $this->decode_data($device, $encoded);
+                if ($from !== Null && ($state['State'] ?? Null) !== $from) {
+                    break;
+                }
+            }
+        }
+        return $state;
+    }
+
+    function is_active_state($state)
+    {
+        return in_array($state, self::$ACTIVE_STATES, true);
     }
 
     function is_smart_course($device, $id)
@@ -935,7 +1102,9 @@ class LGAPI
             'courseData' => base64_encode($xml),
             'selectedCd' => $id,
         );
+        $this->trace_request('washer/courseUpdate', $device, $request);
         $response = $this->lgedm_post($this->api_devices_root . "/washer/courseUpdate", $request, Null, 'lgedmRoot');
+        $this->trace_response('washer/courseUpdate', $response);
         if (($response->returnCd ?? Null) != '0000') {
             $this->log("download_smart_course: courseUpdate вернул " . ($response->returnCd ?? 'пустой ответ'));
             return false;
@@ -1031,7 +1200,9 @@ class LGAPI
             'selectedCd' => $device->Course,
         );
 
+        $this->trace_request('washer/courseUpdate', $device, $data);
         $response = $this->lgedm_post($url, $data, Null, 'lgedmRoot');
+        $this->trace_response('washer/courseUpdate', $response);
         $code = $response->returnCd ?? Null;
         $result = Null;
         if ($code == '0000') {
@@ -1183,9 +1354,9 @@ class LGAPI
     function write_file_atomic($filename, $content)
     {
         $tmp = $filename . '.tmp' . getmypid();
-        if (file_put_contents($tmp, $content) === false || !rename($tmp, $filename)) {
+        if (@file_put_contents($tmp, $content) === false || !@rename($tmp, $filename)) { # без предупреждений на страницу: каталог может быть не доступен веб-серверу на запись
             @unlink($tmp);
-            $this->log("не удалось записать $filename");
+            $this->log("не удалось записать $filename (нет прав на запись в каталог модуля?)");
             return false;
         }
         return true;
